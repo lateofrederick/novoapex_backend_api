@@ -60,7 +60,7 @@ func payoutsBalance(pool *pgxpool.Pool) http.HandlerFunc {
 			return
 		}
 
-		revenue, err := q.SumSuccessfulPaymentAmounts(r.Context(), bizID)
+		revenue, err := q.SumWithdrawablePaymentAmounts(r.Context(), bizID)
 		if err != nil {
 			httpx.WriteError(w, r, err)
 			return

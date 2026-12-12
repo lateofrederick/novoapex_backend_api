@@ -49,11 +49,11 @@ func s7a_requireDocker(t *testing.T) {
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://localhost/_ping", nil)
 	if err != nil {
-		t.Skipf("docker ping request: %v", err)
+		t.Fatalf("docker ping request: %v", err)
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		t.Skipf("docker daemon unavailable at %s: %v", path, err)
+		t.Fatalf("docker daemon unavailable at %s: %v", path, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 }
@@ -341,9 +341,10 @@ func TestS7A_PaymentStrategyA_ReconcileConfirmCancelFollowUps(t *testing.T) {
 	}
 	var outboundCall, pushCall *s7a_enqueueCall
 	for i := range calls {
-		if calls[i].Queue == queue.QOutbound {
+		switch calls[i].Queue {
+		case queue.QOutbound:
 			outboundCall = &calls[i]
-		} else if calls[i].Queue == queue.QPushNotifications {
+		case queue.QPushNotifications:
 			pushCall = &calls[i]
 		}
 	}
@@ -516,7 +517,7 @@ func TestS7A_PaymentAmbiguousMatch_CreatesNoPaymentRow(t *testing.T) {
 	}
 }
 
-func TestS7A_PaymentAmountMismatch_WarnsOnlyNoRow(t *testing.T) {
+func TestS7A_PaymentAmountMismatchHoldsReceiptWithoutSettlement(t *testing.T) {
 	s := s7a_startStack(t)
 	factory := harness.NewFactory(t, s.db)
 	pub := &s7a_fakePublisher{}
@@ -530,8 +531,8 @@ func TestS7A_PaymentAmountMismatch_WarnsOnlyNoRow(t *testing.T) {
 		t.Fatalf("HandlePaymentEvent: %v (mismatch must warn and fall through)", err)
 	}
 
-	if got := s7a_count(t, s.db, `SELECT COUNT(*) FROM payments`); got != 0 {
-		t.Errorf("payments created = %d, want 0 when no tenant matches the phone", got)
+	if got := s7a_count(t, s.db, `SELECT COUNT(*) FROM payments WHERE reconciliation_required`); got != 1 {
+		t.Errorf("payments created = %d, want 1 held receipt for the numeric mismatch", got)
 	}
 	if status := s7a_scalar(t, s.db, `SELECT status::text FROM orders WHERE id = $1`, orderID); status != "CONFIRMED" {
 		t.Errorf("order moved to %s on amount mismatch, want CONFIRMED", status)

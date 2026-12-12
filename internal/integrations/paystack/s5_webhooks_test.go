@@ -223,7 +223,7 @@ func TestS5_ParseWebhookEvent_StatusDerivedFromEventNameOnly(t *testing.T) {
 		t.Errorf("charge.failed -> status %q, want failed", evt.Status)
 	}
 
-	other := `{"event":"transfer.success","data":{"reference":"r3","amount":1}}`
+	other := `{"event":"transfer.success","data":{"reference":"r3","amount":1,"currency":"GHS"}}`
 	if evt, err = ParseWebhookEvent([]byte(other)); err != nil || evt.Status != "pending" {
 		t.Errorf("unknown event -> (%+v,%v), want pending status", evt.Status, err)
 	}
@@ -239,32 +239,21 @@ func TestS5_ParseWebhookEvent_MissingDataThrowsSourceMessage(t *testing.T) {
 	}
 }
 
-func TestS5_ParseWebhookEvent_DefaultsAndAbsents(t *testing.T) {
-	evt, err := ParseWebhookEvent([]byte(`{"event":"charge.success","data":{"amount":51.99}}`))
-	if err != nil {
-		t.Fatal(err)
+func TestS5_ParseWebhookEventRejectsInvalidFinancialInputs(t *testing.T) {
+	for _, body := range []string{
+		`{"event":"charge.success","data":{"amount":51.99,"currency":"GHS"}}`,
+		`{"event":"charge.success","data":{"amount":0,"currency":"GHS"}}`,
+		`{"event":"charge.success","data":{"amount":-1,"currency":"GHS"}}`,
+		`{"event":"charge.success","data":{"amount":5100}}`,
+		`{"event":"charge.success","data":{"currency":"GHS"}}`,
+		`{nope`,
+	} {
+		if _, err := ParseWebhookEvent([]byte(body)); err == nil {
+			t.Errorf("accepted invalid financial input: %s", body)
+		}
 	}
-	if evt.AmountMinor != 51 {
-		t.Errorf("fractional amount -> %d minor (IntPart truncation)", evt.AmountMinor)
-	}
-	if evt.Currency != "GHS" {
-		t.Errorf("defaulted currency = %q", evt.Currency)
-	}
-	if !evt.PaidAt.IsZero() {
-		t.Errorf("absent paid_at must leave zero time, got %v", evt.PaidAt)
-	}
-	if evt.Reference != "" || evt.BusinessID != "" {
-		t.Errorf("absent strings must be empty: %+v", evt)
-	}
-
-	// Unparseable paid_at behaves like JS Invalid Date -> zero time.
-	bad := `{"event":"charge.success","data":{"paid_at":"not-a-date"}}`
-	if evt, err = ParseWebhookEvent([]byte(bad)); err != nil || !evt.PaidAt.IsZero() {
-		t.Errorf("bad paid_at -> (%v,%v)", evt.PaidAt, err)
-	}
-
-	// Malformed JSON surfaces a decode error, not a panic.
-	if _, err = ParseWebhookEvent([]byte(`{nope`)); err == nil {
-		t.Error("malformed JSON must error")
+	evt, err := ParseWebhookEvent([]byte(`{"event":"charge.success","data":{"amount":5100,"currency":"GHS","paid_at":"not-a-date"}}`))
+	if err != nil || !evt.PaidAt.IsZero() {
+		t.Fatalf("invalid optional paid_at: %+v %v", evt, err)
 	}
 }

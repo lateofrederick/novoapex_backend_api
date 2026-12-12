@@ -73,6 +73,7 @@ var ErrMissingSecretKey = errors.New("paystack: secret key not configured")
 // APIError is a typed Paystack failure: non-2xx HTTP status or a false
 // envelope status field. Message carries Paystack's own message string.
 type APIError struct {
+	Definitive bool   // explicit provider rejection, rather than an ambiguous transport/parse failure
 	Endpoint   string // e.g. "/transfer"
 	HTTPStatus int
 	Message    string
@@ -342,7 +343,7 @@ func (c *Client) do(ctx context.Context, endpoint string, reqBody any, out any) 
 	// The provider's success gate: !response.ok || !data.status -> failure
 	// (paystack.provider.ts:229, :272).
 	if resp.StatusCode < 200 || resp.StatusCode > 299 || !env.Status {
-		return &APIError{Endpoint: endpoint, HTTPStatus: resp.StatusCode, Message: env.Message}
+		return &APIError{Endpoint: endpoint, HTTPStatus: resp.StatusCode, Message: env.Message, Definitive: !env.Status && resp.StatusCode < 500}
 	}
 
 	if len(env.Data) > 0 && out != nil {

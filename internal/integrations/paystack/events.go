@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -25,6 +26,7 @@ type NormalisedPaymentEvent struct {
 	Provider          string    // "paystack"
 	Event             string    // raw event name, e.g. charge.success
 	Reference         string    // data.reference
+	TransferCode      string    // data.transfer_code for vendor payout events
 	AmountMinor       int64     // data.amount — provider native minor units
 	Currency          string    // data.currency
 	Status            string    // normalised from EVENT NAME (success/failed/pending) — data.status is ignored, exactly like the source
@@ -53,11 +55,12 @@ type webhookWire struct {
 }
 
 type webhookData struct {
-	Reference string      `json:"reference"`
-	Amount    json.Number `json:"amount"`
-	Currency  string      `json:"currency"`
-	Status    string      `json:"status"` // present on the wire but NOT used for mapping (source derives status from the event name)
-	PaidAt    string      `json:"paid_at"`
+	Reference    string      `json:"reference"`
+	TransferCode string      `json:"transfer_code"`
+	Amount       json.Number `json:"amount"`
+	Currency     string      `json:"currency"`
+	Status       string      `json:"status"` // present on the wire but NOT used for mapping (source derives status from the event name)
+	PaidAt       string      `json:"paid_at"`
 
 	Customer struct {
 		Email string `json:"email"`
@@ -102,17 +105,23 @@ func ParseWebhookEvent(body []byte) (NormalisedPaymentEvent, error) {
 	}
 
 	minor := int64(0)
-	if s := wire.Data.Amount.String(); s != "" {
-		if d, err := decimal.NewFromString(s); err == nil {
-			// Paystack minor-unit amounts are integers per API spec;
-			// IntPart truncates any exotic fractional payload.
-			minor = d.IntPart()
-		}
+	known := false
+	switch wire.Event {
+	case "charge.success", "charge.failed", "charge.pending", "transfer.success", "transfer.failed", "transfer.reversed":
+		known = true
 	}
-
+	if text := wire.Data.Amount.String(); text != "" {
+		value, err := decimal.NewFromString(text)
+		if err != nil || !value.IsPositive() || !value.Equal(value.Truncate(0)) || value.GreaterThan(decimal.NewFromInt(math.MaxInt64)) {
+			return NormalisedPaymentEvent{RawJSON: body}, errors.New("paystack: invalid minor-unit amount")
+		}
+		minor = value.IntPart()
+	} else if known {
+		return NormalisedPaymentEvent{RawJSON: body}, errors.New("paystack: missing amount")
+	}
 	currency := strings.ToUpper(wire.Data.Currency)
-	if currency == "" {
-		currency = "GHS" // ((data.currency as string) ?? 'GHS').toUpperCase()
+	if known && currency == "" {
+		return NormalisedPaymentEvent{RawJSON: body}, errors.New("paystack: missing currency")
 	}
 
 	var paidAt time.Time
@@ -126,6 +135,7 @@ func ParseWebhookEvent(body []byte) (NormalisedPaymentEvent, error) {
 		Provider:          "paystack",
 		Event:             wire.Event,
 		Reference:         wire.Data.Reference,
+		TransferCode:      wire.Data.TransferCode,
 		AmountMinor:       minor,
 		Currency:          currency,
 		Status:            status,

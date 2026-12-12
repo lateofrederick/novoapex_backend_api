@@ -15,11 +15,11 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/shopspring/decimal"
@@ -76,279 +76,230 @@ func RegisterPaymentEvents(reg queue.Registrar, deps Deps) {
 	})
 }
 
-// HandlePaymentEvent ports PaymentEventProcessor.process
-// (payment-event.processor.ts:41-348):
-//
-//  1. idempotency on payments.external_reference (+ unique-violation swallow),
-//  2. Strategy A reconcile by reference == order.id with Decimal-equal amount,
-//  3. Strategy B fallback phone+amount scoped by metadata businessId over the
-//     top-5 CONFIRMED/PAYMENT_PENDING orders; ambiguous >1 abandons entirely
-//     creating NO payment row (characterized T0.11b),
-//  4. cancel pending scheduled follow-ups for reconciled orders,
-//  5. Payment row with all fields incl rawWebhookPayload preserved verbatim,
-//  6. customer confirmation outbound_messages row persisted BEFORE the
-//     outbound enqueue; publish failure never loses the row (the outbox sweep
-//     recovers it).
+// HandlePaymentEvent applies one provider outcome under a transaction. Event
+// delivery deduplication is separate from the transaction's monotonic state:
+// PENDING/FAILED may advance to SUCCESS, but SUCCESS cannot be downgraded.
 func HandlePaymentEvent(ctx context.Context, deps Deps, evt paystack.NormalisedPaymentEvent) error {
-	pool := deps.Pool
-	if pool == nil {
+	if deps.Pool == nil {
 		return errors.New("payment-events: nil pool")
 	}
-
-	slog.InfoContext(ctx, "Processing payment event",
-		"event", "payment_event_started",
-		"providerName", evt.Provider)
-
-	amountMajor := money.FromMinorUnits(evt.AmountMinor)
-	customerPhone := customerPhoneFromRaw(evt.RawJSON)
-
-	if evt.Reference != "" {
-		var existingID string
-		err := pool.QueryRow(ctx,
-			`SELECT id FROM payments WHERE external_reference = $1`, evt.Reference).Scan(&existingID)
-		if err == nil {
-			slog.InfoContext(ctx, "Duplicate payment event — skipping",
-				"event", "payment_event_duplicate",
-				"externalReference", evt.Reference,
-				"existingPaymentId", existingID)
-			return nil
-		}
-		if !errors.Is(err, pgx.ErrNoRows) {
-			return fmt.Errorf("payment-events: idempotency probe: %w", err)
-		}
+	if strings.HasPrefix(evt.Event, "transfer.") {
+		return handleTransferEvent(ctx, deps.Pool, evt)
 	}
-
-	var customerID, orderID, businessID string
-	now := time.Now().UTC()
-
-	if evt.Reference != "" {
-		var oBiz, oCust string
-		var total decimal.Decimal
-		err := pool.QueryRow(ctx, `
-			SELECT o.business_id, o.customer_id, o.total_amount
-			  FROM orders o
-			  JOIN customers c ON c.id = o.customer_id
-			 WHERE o.id = $1`, evt.Reference).Scan(&oBiz, &oCust, &total)
-		switch {
-		case errors.Is(err, pgx.ErrNoRows):
-		case err != nil:
-			return fmt.Errorf("payment-events: strategy A lookup: %w", err)
-		default:
-			if total.Equal(amountMajor) {
-				businessID, customerID, orderID = oBiz, oCust, evt.Reference
-				if err := settleReconciledOrder(ctx, pool, evt, evt.Reference, now); err != nil {
-					return err
-				}
-				slog.InfoContext(ctx, "Payment reconciled with order by reference",
-					"event", "payment_reconciled",
-					"orderId", evt.Reference,
-					"customerId", oCust,
-					"orderAmount", total.String(),
-					"paymentAmount", amountMajor.String())
-			} else {
-				slog.WarnContext(ctx, "Order found by reference but amount mismatch",
-					"event", "payment_amount_mismatch",
-					"orderId", evt.Reference,
-					"orderAmount", total.String(),
-					"paymentAmount", amountMajor.String())
-			}
-		}
-	}
-
-	if orderID == "" && customerPhone != "" {
-		query := `
-			SELECT c.id, c.business_id, o.id, o.total_amount
-			  FROM customers c
-			  LEFT JOIN LATERAL (
-			       SELECT id, total_amount
-			         FROM orders
-			        WHERE customer_id = c.id
-			          AND status IN ('CONFIRMED', 'PAYMENT_PENDING')
-			        ORDER BY created_at DESC
-			        LIMIT 5) o ON true
-			 WHERE c.phone = $1`
-		args := []any{customerPhone}
-		if evt.BusinessID != "" {
-			query += ` AND c.business_id = $2`
-			args = append(args, evt.BusinessID)
-		}
-
-		type candidate struct {
-			customerID string
-			businessID string
-			orderID    string
-		}
-		customers := map[string]string{}
-		var candidates []candidate
-
-		rows, err := pool.Query(ctx, query, args...)
-		if err != nil {
-			return fmt.Errorf("payment-events: strategy B query: %w", err)
-		}
-		for rows.Next() {
-			var cID, cBiz string
-			var oID pgtype.Text
-			var total decimal.Decimal
-			if err := rows.Scan(&cID, &cBiz, &oID, &total); err != nil {
-				rows.Close()
-				return fmt.Errorf("payment-events: strategy B scan: %w", err)
-			}
-			customers[cID] = cBiz
-			if !oID.Valid || !total.Equal(amountMajor) {
-				continue
-			}
-			candidates = append(candidates, candidate{customerID: cID, businessID: cBiz, orderID: oID.String})
-		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
-			return fmt.Errorf("payment-events: strategy B rows: %w", err)
-		}
-		rows.Close()
-
-		switch {
-		case len(candidates) == 1:
-			match := candidates[0]
-			customerID, businessID, orderID = match.customerID, match.businessID, match.orderID
-			if err := settleReconciledOrder(ctx, pool, evt, match.orderID, now); err != nil {
-				return err
-			}
-			slog.InfoContext(ctx, "Payment reconciled with order by phone+amount",
-				"event", "payment_reconciled",
-				"orderId", match.orderID,
-				"customerId", match.customerID,
-				"paymentAmount", amountMajor.String())
-		case len(candidates) > 1:
-			slog.WarnContext(ctx, "Ambiguous phone+amount match across tenants — manual reconciliation needed",
-				"event", "payment_ambiguous_match",
-				"customerPhone", customerPhone,
-				"amount", amountMajor.String(),
-				"candidateCount", len(candidates))
-		case evt.BusinessID != "" && len(customers) == 1:
-			for cID := range customers {
-				customerID = cID
-			}
-			businessID = evt.BusinessID
-			logPaymentUnmatched(ctx, customerPhone, customerID, amountMajor)
-		case len(customers) == 1:
-			for cID, cBiz := range customers {
-				customerID, businessID = cID, cBiz
-			}
-			logPaymentUnmatched(ctx, customerPhone, customerID, amountMajor)
-		case len(customers) > 1:
-			slog.WarnContext(ctx, "Payment phone maps to multiple tenants with no order match — cannot attribute",
-				"event", "payment_ambiguous_no_order",
-				"customerPhone", customerPhone,
-				"amount", amountMajor.String(),
-				"tenantCount", len(customers))
-		}
-	}
-
-	if businessID == "" {
-		slog.WarnContext(ctx, "Cannot determine business for payment — no matching customer found",
-			"event", "payment_no_business",
-			"customerPhone", customerPhone,
-			"externalReference", evt.Reference)
+	switch evt.Event {
+	case "charge.success":
+		evt.Status = "success"
+	case "charge.failed":
+		evt.Status = "failed"
+	case "charge.pending":
+		evt.Status = "pending"
+	default:
+		slog.WarnContext(ctx, "Ignoring unsupported payment event", "eventType", evt.Event)
 		return nil
 	}
-
-	if orderID != "" {
-		tag, err := pool.Exec(ctx, `
-			UPDATE scheduled_follow_ups
-			   SET cancelled_at = $2
-			 WHERE order_id = $1 AND executed_at IS NULL AND cancelled_at IS NULL`,
-			orderID, now)
-		if err != nil {
-			return fmt.Errorf("payment-events: cancel follow-ups: %w", err)
-		}
-		if tag.RowsAffected() > 0 {
-			slog.InfoContext(ctx, "Cancelled pending follow-ups after payment",
-				"event", "follow_ups_cancelled",
-				"orderId", orderID,
-				"cancelledCount", tag.RowsAffected())
-		}
+	if evt.Reference == "" || evt.AmountMinor <= 0 || evt.Currency == "" {
+		return errors.New("payment-events: reference, positive amount and currency are required")
 	}
-
-	status := paymentStatusFor(evt.Status)
-
-	paymentID, err := insertPayment(ctx, pool, paymentInsert{
-		businessID:     businessID,
-		customerID:     customerID,
-		orderID:        orderID,
-		reference:      evt.Reference,
-		amount:         amountMajor,
-		currency:       evt.Currency,
-		provider:       evt.Provider,
-		network:        evt.AuthorizationBank,
-		status:         status,
-		paidAt:         evt.PaidAt.UTC(),
-		reconciled:     orderID != "",
-		reconciledAt:   now,
-		rawWebhookBody: evt.RawJSON,
-	})
-	if err != nil {
-		var pgErr *pgconn.PgError
-		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
-			slog.InfoContext(ctx, "Duplicate payment event — skipping",
-				"event", "payment_event_duplicate",
-				"externalReference", evt.Reference)
-			return nil
-		}
-		return fmt.Errorf("payment-events: create payment: %w", err)
-	}
-
-	slog.InfoContext(ctx, "Payment record created",
-		"event", "payment_created",
-		"paymentId", paymentID,
-		"status", status,
-		"reconciled", orderID != "")
-
-	if orderID != "" && evt.Status == "success" {
-		_ = EnqueuePush(ctx, deps.Publisher, PushJobPayload{
-			BusinessID: businessID,
-			Title:      "Payment Confirmed! 💰",
-			Body:       fmt.Sprintf("%s %s paid for order. Ready to fulfill.", evt.Currency, amountMajor.StringFixed(2)),
-			Sound:      "default",
-			ChannelID:  "orders",
-			Priority:   "high",
-			Data: map[string]any{
-				"type":     "ORDER_PAID",
-				"version":  "1.0",
-				"entityId": orderID,
-				"url":      "/orders/" + orderID,
-				"metadata": map[string]any{
-					"orderId":          orderID,
-					"amountPaid":       amountMajor.StringFixed(2),
-					"currency":         evt.Currency,
-					"paymentReference": evt.Reference,
-				},
-			},
-		})
-	}
-
-	// Payment-behaviour signal: remember how this customer actually pays.
-	// Latest successful payment wins — same policy as sentiment/delivery_area
-	// in ProfileBuilderHandler. Non-blocking: never let this fail the webhook.
-	if customerID != "" && evt.Status == "success" && evt.AuthorizationBank != "" {
-		if _, perr := pool.Exec(ctx,
-			`UPDATE customer_profiles SET preferred_payment_network = $1, updated_at = CURRENT_TIMESTAMP WHERE customer_id = $2`,
-			evt.AuthorizationBank, customerID); perr != nil {
-			slog.WarnContext(ctx, "Failed to record preferred payment network (non-blocking)",
-				"customerId", customerID, "error", perr.Error())
-		}
-	}
-
-	if orderID != "" && evt.Status == "success" && customerID != "" {
-		if err := sendPaymentConfirmation(ctx, deps, confirmationInput{
-			businessID:  businessID,
-			customerID:  customerID,
-			currency:    evt.Currency,
-			amountMajor: amountMajor,
-		}); err != nil {
+	evt.Currency = strings.ToUpper(evt.Currency)
+	amount := money.FromMinorUnits(evt.AmountMinor)
+	now := time.Now().UTC()
+	var outboundID, paidOrderID, businessID string
+	err := pgx.BeginFunc(ctx, deps.Pool, func(tx pgx.Tx) error {
+		// Serialize duplicate/reordered outcomes even before a payment row exists.
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext($1))`, "payment:"+evt.Reference); err != nil {
 			return err
 		}
+		var paymentID, priorStatus, priorProvider, priorCurrency, priorBusiness string
+		var priorAmount decimal.Decimal
+		err := tx.QueryRow(ctx, `SELECT id, status::text, provider, amount, currency, business_id FROM payments WHERE external_reference=$1 FOR UPDATE`, evt.Reference).
+			Scan(&paymentID, &priorStatus, &priorProvider, &priorAmount, &priorCurrency, &priorBusiness)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
+		if err == nil {
+			if priorProvider != evt.Provider || !priorAmount.Equal(amount) || priorCurrency != evt.Currency || (evt.BusinessID != "" && priorBusiness != evt.BusinessID) {
+				return errors.New("payment-events: conflicting identity for existing payment reference")
+			}
+			if priorStatus == "SUCCESS" || priorStatus == paymentStatusFor(evt.Status) || (priorStatus == "FAILED" && evt.Status == "pending") {
+				return nil
+			}
+		}
+		match, err := resolvePaymentOrder(ctx, tx, evt, amount)
+		if err != nil {
+			return err
+		}
+		if match.businessID == "" {
+			return nil
+		}
+		businessID = match.businessID
+		manual, reason := match.manual, match.reason
+		settled := false
+		if match.orderID != "" && !manual {
+			switch evt.Status {
+			case "success":
+				if (match.orderStatus == "CONFIRMED" || match.orderStatus == "PAYMENT_PENDING") && !match.stockRestored {
+					if _, err := tx.Exec(ctx, `UPDATE orders SET status='PAID',updated_at=$2 WHERE id=$1`, match.orderID, now); err != nil {
+						return err
+					}
+					if err := transitionOrderConversationTx(ctx, tx, match.orderID, domain.StateInvoicing, domain.StatePaid); err != nil {
+						return err
+					}
+					settled = true
+					paidOrderID = match.orderID
+				} else {
+					// Never silently fulfill a payment after cancellation/restock or apply
+					// a second receipt to an already-paid order. Hold it for reconciliation.
+					manual = true
+					reason = "order_not_payable"
+				}
+			case "failed":
+				if err := cancelOrderTx(ctx, tx, match.orderID, "payment_failed", now); err != nil {
+					return err
+				}
+			}
+		}
+		if evt.Status == "success" && match.orderID == "" {
+			manual = true
+			if reason == "" {
+				reason = "unmatched_payment"
+			}
+		}
+		if paymentID == "" {
+			paymentID = uuid.NewString()
+		}
+		var paidAt any
+		if evt.Status == "success" {
+			if evt.PaidAt.IsZero() {
+				paidAt = now
+			} else {
+				paidAt = evt.PaidAt.UTC()
+			}
+		}
+		var reconciledAt any
+		if settled {
+			reconciledAt = now
+		}
+		raw := evt.RawJSON
+		if !json.Valid(raw) {
+			raw = []byte(`{}`)
+		}
+		_, err = tx.Exec(ctx, `INSERT INTO payments
+   (id,business_id,customer_id,order_id,external_reference,amount,currency,provider,network,status,paid_at,reconciled_at,raw_webhook_payload,reconciliation_required,reconciliation_reason)
+   VALUES($1,$2,NULLIF($3,''),NULLIF($4,''),$5,$6,$7,$8,NULLIF($9,''),$10,$11,$12,$13,$14,NULLIF($15,''))
+   ON CONFLICT(external_reference) DO UPDATE SET status=EXCLUDED.status,paid_at=EXCLUDED.paid_at,
+   reconciled_at=EXCLUDED.reconciled_at,raw_webhook_payload=EXCLUDED.raw_webhook_payload,
+   order_id=EXCLUDED.order_id,customer_id=EXCLUDED.customer_id,network=EXCLUDED.network,
+   reconciliation_required=EXCLUDED.reconciliation_required,reconciliation_reason=EXCLUDED.reconciliation_reason`,
+			paymentID, match.businessID, match.customerID, match.orderID, evt.Reference, amount, evt.Currency, evt.Provider, evt.AuthorizationBank, paymentStatusFor(evt.Status), paidAt, reconciledAt, raw, manual, reason)
+		if err != nil {
+			return fmt.Errorf("payment-events: persist payment: %w", err)
+		}
+		if settled {
+			if _, err := tx.Exec(ctx, `UPDATE scheduled_follow_ups SET cancelled_at=$2 WHERE order_id=$1 AND executed_at IS NULL AND cancelled_at IS NULL`, match.orderID, now); err != nil {
+				return err
+			}
+			outboundID, err = persistPaymentConfirmation(ctx, tx, paymentID, confirmationInput{businessID: match.businessID, customerID: match.customerID, currency: evt.Currency, amountMajor: amount})
+			if err != nil {
+				return err
+			}
+		}
+		if evt.Status == "success" && evt.AuthorizationBank != "" && match.customerID != "" {
+			if _, err := tx.Exec(ctx, `UPDATE customer_profiles SET preferred_payment_network=$2,updated_at=$3 WHERE customer_id=$1`, match.customerID, evt.AuthorizationBank, now); err != nil {
+				return err
+			}
+		}
+		if manual {
+			slog.WarnContext(ctx, "Payment held for manual reconciliation", "paymentId", paymentID, "reason", reason)
+		}
+		return nil
+	})
+	if err != nil {
+		return err
 	}
-
+	if outboundID != "" && deps.Publisher != nil {
+		if err := queue.PublishOutbound(ctx, deps.Publisher, outboundID); err != nil {
+			slog.WarnContext(ctx, "Payment confirmation retained for outbox sweep", "outboundMessageId", outboundID, "error", err)
+		}
+	}
+	if paidOrderID != "" {
+		_ = EnqueuePush(ctx, deps.Publisher, PushJobPayload{BusinessID: businessID, Title: "Payment Confirmed! 💰", Body: fmt.Sprintf("%s %s paid for order. Ready to fulfill.", evt.Currency, amount.StringFixed(2)), Sound: "default", ChannelID: "orders", Priority: "high", Data: map[string]any{"type": "ORDER_PAID", "version": "1.0", "entityId": paidOrderID, "url": "/orders/" + paidOrderID, "metadata": map[string]any{"orderId": paidOrderID, "amountPaid": amount.StringFixed(2), "currency": evt.Currency, "paymentReference": evt.Reference}}})
+	}
 	return nil
+}
+
+type paymentOrderMatch struct {
+	businessID, customerID, orderID, orderStatus string
+	stockRestored, manual                        bool
+	reason                                       string
+}
+
+func resolvePaymentOrder(ctx context.Context, tx pgx.Tx, evt paystack.NormalisedPaymentEvent, amount decimal.Decimal) (paymentOrderMatch, error) {
+	var m paymentOrderMatch
+	var total decimal.Decimal
+	var currency string
+	err := tx.QueryRow(ctx, `SELECT business_id,customer_id,id,status::text,total_amount,currency,stock_restored_at IS NOT NULL FROM orders WHERE id=$1 FOR UPDATE`, evt.Reference).
+		Scan(&m.businessID, &m.customerID, &m.orderID, &m.orderStatus, &total, &currency, &m.stockRestored)
+	if err == nil {
+		if evt.BusinessID != "" && evt.BusinessID != m.businessID {
+			return paymentOrderMatch{}, errors.New("payment-events: order tenant metadata mismatch")
+		}
+		if currency != evt.Currency || !total.Equal(amount) {
+			m.manual = true
+			m.reason = "amount_or_currency_mismatch"
+		}
+		return m, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return m, err
+	}
+	// Legacy transactions may not carry an order reference. Only an unambiguous
+	// same-currency phone/amount match may settle, and it is locked/revalidated.
+	phone := customerPhoneFromRaw(evt.RawJSON)
+	if phone == "" {
+		return m, nil
+	}
+	rows, err := tx.Query(ctx, `SELECT c.id,c.business_id,o.id FROM customers c
+ LEFT JOIN orders o ON o.customer_id=c.id AND o.status IN ('CONFIRMED','PAYMENT_PENDING') AND o.total_amount=$2 AND o.currency=$3
+ WHERE c.phone=$1 AND ($4='' OR c.business_id=$4)`, phone, amount, evt.Currency, evt.BusinessID)
+	if err != nil {
+		return m, err
+	}
+	customers := map[string]string{}
+	var candidates []paymentOrderMatch
+	for rows.Next() {
+		var cid, biz string
+		var oid pgtype.Text
+		if err := rows.Scan(&cid, &biz, &oid); err != nil {
+			rows.Close()
+			return m, err
+		}
+		customers[cid] = biz
+		if oid.Valid {
+			candidates = append(candidates, paymentOrderMatch{businessID: biz, customerID: cid, orderID: oid.String})
+		}
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return m, err
+	}
+	if len(candidates) > 1 {
+		return m, nil
+	}
+	if len(candidates) == 1 {
+		m = candidates[0]
+		err := tx.QueryRow(ctx, `SELECT status::text,stock_restored_at IS NOT NULL FROM orders WHERE id=$1 FOR UPDATE`, m.orderID).Scan(&m.orderStatus, &m.stockRestored)
+		return m, err
+	}
+	if len(customers) == 1 {
+		for cid, biz := range customers {
+			m.customerID = cid
+			m.businessID = biz
+		}
+		m.manual = true
+		m.reason = "unmatched_payment"
+	}
+	return m, nil
 }
 
 func paymentStatusFor(normalisedStatus string) string {
@@ -362,137 +313,39 @@ func paymentStatusFor(normalisedStatus string) string {
 	}
 }
 
-// settleReconciledOrder applies the payment outcome to a reconciled order and
-// its conversation state:
-//
-//	success -> order PAID + conversation INVOICING -> PAID
-//	failed  -> order CANCELLED + conversation INVOICING -> CANCELLED
-//	           + order.cancelled event (for restock / reset)
-//
-// Anything else that reconciled (e.g. a "pending" mobile-money settle) is
-// treated as paid, matching the reconciliation's amount-match contract.
-func settleReconciledOrder(ctx context.Context, pool *pgxpool.Pool, evt paystack.NormalisedPaymentEvent, orderID string, now time.Time) error {
-	if evt.Status == "failed" {
-		return cancelOrder(ctx, pool, orderID, "payment_failed", now)
-	}
-	if _, err := pool.Exec(ctx,
-		`UPDATE orders SET status = 'PAID', updated_at = $2 WHERE id = $1`, orderID, now); err != nil {
-		return fmt.Errorf("payment-events: mark order PAID: %w", err)
-	}
-	return transitionOrderConversation(ctx, pool, orderID, domain.StateInvoicing, domain.StatePaid)
-}
-
 // cancelOrder marks the order CANCELLED (unless already paid), closes the
 // conversation INVOICING -> CANCELLED and emits order.cancelled — all in one
 // transaction so the event can never exist without its state change. Shared by
 // the failed-payment path and the checkout-expiry scanner.
 func cancelOrder(ctx context.Context, pool *pgxpool.Pool, orderID, reason string, now time.Time) error {
-	return pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
-		tag, err := tx.Exec(ctx,
-			`UPDATE orders SET status = 'CANCELLED', updated_at = $2
-			  WHERE id = $1 AND status IN ('CONFIRMED', 'PAYMENT_PENDING')`, orderID, now)
-		if err != nil {
-			return err
-		}
-		if tag.RowsAffected() == 0 {
-			return nil // already paid / cancelled / missing
-		}
-
-		var convID string
-		if err := tx.QueryRow(ctx,
-			`SELECT COALESCE(conversation_id, '') FROM orders WHERE id = $1`, orderID).Scan(&convID); err != nil {
-			return err
-		}
-		if convID != "" {
-			if _, err := domain.TransitionTx(ctx, tx, convID, domain.StateInvoicing, domain.StateCancelled); err != nil {
-				return err
-			}
-		}
-
-		_, err = events.Insert(ctx, tx, events.Event{
-			AggregateType: events.AggregateTypeOrder,
-			AggregateID:   orderID,
-			Type:          events.TypeOrderCancelled,
-			Payload:       events.OrderCancelled{OrderID: orderID, Reason: reason},
-		})
-		return err
-	})
+	return pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error { return cancelOrderTx(ctx, tx, orderID, reason, now) })
 }
 
-// transitionOrderConversation transitions the order's conversation from `from`
-// to `to`; a no-op when the order has no conversation or already left `from`.
-func transitionOrderConversation(ctx context.Context, pool *pgxpool.Pool, orderID string, from, to domain.ConversationState) error {
+func cancelOrderTx(ctx context.Context, tx pgx.Tx, orderID, reason string, now time.Time) error {
+	tag, err := tx.Exec(ctx, `UPDATE orders SET status='CANCELLED',updated_at=$2 WHERE id=$1 AND status IN ('CONFIRMED','PAYMENT_PENDING')`, orderID, now)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return nil
+	}
+	if err := transitionOrderConversationTx(ctx, tx, orderID, domain.StateInvoicing, domain.StateCancelled); err != nil {
+		return err
+	}
+	_, err = events.Insert(ctx, tx, events.Event{AggregateType: events.AggregateTypeOrder, AggregateID: orderID, Type: events.TypeOrderCancelled, Payload: events.OrderCancelled{OrderID: orderID, Reason: reason}})
+	return err
+}
+
+func transitionOrderConversationTx(ctx context.Context, tx pgx.Tx, orderID string, from, to domain.ConversationState) error {
 	var convID string
-	if err := pool.QueryRow(ctx,
-		`SELECT COALESCE(conversation_id, '') FROM orders WHERE id = $1`, orderID).Scan(&convID); err != nil {
-		return fmt.Errorf("payment-events: order conversation lookup: %w", err)
+	if err := tx.QueryRow(ctx, `SELECT COALESCE(conversation_id,'') FROM orders WHERE id=$1`, orderID).Scan(&convID); err != nil {
+		return err
 	}
 	if convID == "" {
 		return nil
 	}
-	ok, err := domain.Transition(ctx, pool, convID, from, to)
-	if err != nil {
-		return err
-	}
-	if !ok {
-		slog.InfoContext(ctx, "Order conversation transition skipped",
-			"orderId", orderID, "from", from, "to", to)
-	}
-	return nil
-}
-
-type paymentInsert struct {
-	businessID     string
-	customerID     string
-	orderID        string
-	reference      string
-	amount         decimal.Decimal
-	currency       string
-	provider       string
-	network        string
-	status         string
-	paidAt         time.Time
-	reconciled     bool
-	reconciledAt   time.Time
-	rawWebhookBody []byte
-}
-
-func insertPayment(ctx context.Context, pool *pgxpool.Pool, p paymentInsert) (string, error) {
-	var customerArg, orderArg any
-	if p.customerID != "" {
-		customerArg = p.customerID
-	}
-	if p.orderID != "" {
-		orderArg = p.orderID
-	}
-	var referenceArg, networkArg any
-	if p.reference != "" {
-		referenceArg = p.reference
-	}
-	if p.network != "" {
-		networkArg = p.network
-	}
-	var paidAtArg any
-	if !p.paidAt.IsZero() {
-		paidAtArg = p.paidAt
-	}
-	var reconciledAtArg any
-	if p.reconciled {
-		reconciledAtArg = p.reconciledAt
-	}
-
-	id := uuid.NewString()
-	if _, err := pool.Exec(ctx, `
-		INSERT INTO payments
-			(id, business_id, customer_id, order_id, external_reference, amount,
-			 currency, provider, network, status, paid_at, reconciled_at, raw_webhook_payload)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
-		id, p.businessID, customerArg, orderArg, referenceArg, p.amount,
-		p.currency, p.provider, networkArg, p.status,
-		paidAtArg, reconciledAtArg, p.rawWebhookBody); err != nil {
-		return "", err
-	}
-	return id, nil
+	_, err := domain.TransitionTx(ctx, tx, convID, from, to)
+	return err
 }
 
 type confirmationInput struct {
@@ -502,26 +355,26 @@ type confirmationInput struct {
 	amountMajor decimal.Decimal
 }
 
-func sendPaymentConfirmation(ctx context.Context, deps Deps, in confirmationInput) error {
+func persistPaymentConfirmation(ctx context.Context, tx pgx.Tx, paymentID string, in confirmationInput) (string, error) {
 	var phone string
-	err := deps.Pool.QueryRow(ctx,
+	err := tx.QueryRow(ctx,
 		`SELECT phone FROM customers WHERE id = $1`, in.customerID).Scan(&phone)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil
+		return "", nil
 	}
 	if err != nil {
-		return fmt.Errorf("payment-events: confirmation customer lookup: %w", err)
+		return "", fmt.Errorf("payment-events: confirmation customer lookup: %w", err)
 	}
 
 	var conversationID string
-	err = deps.Pool.QueryRow(ctx,
+	err = tx.QueryRow(ctx,
 		`SELECT id FROM conversations WHERE business_id = $1 AND customer_phone = $2`,
 		in.businessID, phone).Scan(&conversationID)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil
+		return "", nil
 	}
 	if err != nil {
-		return fmt.Errorf("payment-events: confirmation conversation lookup: %w", err)
+		return "", fmt.Errorf("payment-events: confirmation conversation lookup: %w", err)
 	}
 
 	formattedAmount := in.currency + " " + in.amountMajor.StringFixed(2)
@@ -534,40 +387,19 @@ func sendPaymentConfirmation(ctx context.Context, deps Deps, in confirmationInpu
 		phone, text))
 
 	outboundID := uuid.NewString()
-	if _, err := deps.Pool.Exec(ctx, `
+	if _, err := tx.Exec(ctx, `
 		INSERT INTO outbound_messages
 			(id, business_id, conversation_id, recipient_phone, message_type,
-			 text_content, raw_payload, status)
-		VALUES ($1, $2, $3, $4, 'text', $5, $6, 'pending')`,
-		outboundID, in.businessID, conversationID, phone, text, rawPayload); err != nil {
-		return fmt.Errorf("payment-events: persist confirmation outbound: %w", err)
+			 text_content, raw_payload, status, delivery_key)
+		VALUES ($1, $2, $3, $4, 'text', $5, $6, 'pending', $7) ON CONFLICT (delivery_key) WHERE delivery_key IS NOT NULL DO NOTHING`,
+		outboundID, in.businessID, conversationID, phone, text, rawPayload, "payment-confirmation:"+paymentID); err != nil {
+		return "", fmt.Errorf("payment-events: persist confirmation outbound: %w", err)
 	}
 
-	if deps.Publisher == nil {
-		slog.WarnContext(ctx, "outbound publish skipped: no queue bridge wired (ADR 0001)",
-			"outboundMessageId", outboundID)
-		return nil
+	if err := tx.QueryRow(ctx, `SELECT id FROM outbound_messages WHERE delivery_key=$1`, "payment-confirmation:"+paymentID).Scan(&outboundID); err != nil {
+		return "", err
 	}
-	if err := queue.PublishOutbound(ctx, deps.Publisher, outboundID); err != nil {
-		slog.ErrorContext(ctx, "Failed to enqueue payment confirmation (row kept for outbox sweep)",
-			"outboundMessageId", outboundID,
-			"error", err.Error())
-		return nil
-	}
-
-	slog.InfoContext(ctx, "Payment confirmation message enqueued",
-		"event", "payment_confirmation_sent",
-		"customerId", in.customerID,
-		"conversationId", conversationID)
-	return nil
-}
-
-func logPaymentUnmatched(ctx context.Context, phone, customerID string, amount decimal.Decimal) {
-	slog.WarnContext(ctx, "Payment received but no matching order found — manual reconciliation needed",
-		"event", "payment_unmatched",
-		"customerPhone", phone,
-		"amount", amount.String(),
-		"customerId", customerID)
+	return outboundID, nil
 }
 
 // customerPhoneFromRaw reads data.customer.phone from the verbatim webhook

@@ -109,6 +109,14 @@ func payoutsRequest(pool *pgxpool.Pool, mover PaystackMover) http.HandlerFunc {
 		final, err := wo_executeTransfer(r.Context(), q, mover, bizID,
 			business.PaystackRecipientCode.String, business.Currency, dto, payout)
 		if err != nil {
+			var uncertain *payoutTransferUncertain
+			if errors.As(err, &uncertain) {
+				// The provider may already have accepted this reference. Keep
+				// the reservation until a signed transfer outcome resolves it.
+				slog.Warn("Payout awaiting provider confirmation", "payoutId", payout.ID, "reference", payout.Reference.String, "error", err)
+				_ = httpx.WriteJSON(w, http.StatusAccepted, wo_payoutJSON(payout))
+				return
+			}
 			// Release the reservation: FAILED stops counting against balance
 			// (payouts.service.ts:199-210); update failures are logged and
 			// swallowed like the source's .catch(logger.error).
@@ -254,7 +262,7 @@ func wo_reservePayout(ctx context.Context, pool *pgxpool.Pool, bizID, currency s
 		return gen.Payout{}, err
 	}
 
-	revenue, err := qtx.SumSuccessfulPaymentAmounts(ctx, bizID)
+	revenue, err := qtx.SumWithdrawablePaymentAmounts(ctx, bizID)
 	if err != nil {
 		return gen.Payout{}, err
 	}
@@ -329,20 +337,37 @@ func wo_executeTransfer(ctx context.Context, q *gen.Queries, mover PaystackMover
 		Reference:   payout.Reference.String,
 	})
 	if err != nil {
-		return payout, httpx.NewHTTPException(http.StatusBadRequest,
-			"Failed to initiate transfer via Paystack")
+		var rejection *paystack.APIError
+		if errors.As(err, &rejection) && rejection.Definitive {
+			return payout, httpx.NewHTTPException(http.StatusBadRequest, "Failed to initiate transfer via Paystack")
+		}
+		return payout, &payoutTransferUncertain{err: err}
 	}
 
 	status := gen.PaymentStatusPENDING
-	if result.Status == "success" {
+	switch result.Status {
+	case "success":
 		status = gen.PaymentStatusSUCCESS
+	case "failed", "reversed":
+		status = gen.PaymentStatusFAILED
 	}
-	return q.CompletePayout(ctx, gen.CompletePayoutParams{
+	final, err := q.CompletePayout(ctx, gen.CompletePayoutParams{
 		PaystackTransferID: pgtype.Text{String: result.TransferCode, Valid: true},
 		Status:             status,
 		ID:                 payout.ID,
 	})
+	if err != nil {
+		return payout, &payoutTransferUncertain{err: err}
+	}
+	return final, nil
 }
+
+type payoutTransferUncertain struct{ err error }
+
+func (e *payoutTransferUncertain) Error() string {
+	return "payout pending provider confirmation: " + e.err.Error()
+}
+func (e *payoutTransferUncertain) Unwrap() error { return e.err }
 
 // wo_payoutJSON renders the Prisma Payout payload key-for-key (same shape as
 // GET /payouts/history rows).
