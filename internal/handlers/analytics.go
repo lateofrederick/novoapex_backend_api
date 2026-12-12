@@ -4,6 +4,7 @@ import (
 	"net/http"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/novoapex/novoapex-backend-api/internal/db/gen"
@@ -78,7 +79,7 @@ func dashboardSummary(pool *pgxpool.Pool) http.HandlerFunc {
 }
 
 // analyticsOverview ports AnalyticsService.getOverview (analytics.service.ts:29-51).
-// averageResponseTimeMins stays the hardcoded stub value 5.
+// Response latency is measured from delivered messages in the last 30 days.
 func analyticsOverview(pool *pgxpool.Pool) http.HandlerFunc {
 	q := gen.New(pool)
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -98,6 +99,11 @@ func analyticsOverview(pool *pgxpool.Pool) http.HandlerFunc {
 			return
 		}
 
+		average, err := q.AverageFirstResponseMinutes(r.Context(), pgtype.Text{String: bizID, Valid: true})
+		if err != nil {
+			httpx.WriteError(w, r, err)
+			return
+		}
 		_ = httpx.WriteJSON(w, http.StatusOK, struct {
 			RescuedLeads            int `json:"rescuedLeads"`
 			TotalConversations      int `json:"totalConversations"`
@@ -105,7 +111,7 @@ func analyticsOverview(pool *pgxpool.Pool) http.HandlerFunc {
 		}{
 			RescuedLeads:            int(rescued),
 			TotalConversations:      int(totalConversations),
-			AverageResponseTimeMins: 5,
+			AverageResponseTimeMins: int(average),
 		})
 	}
 }

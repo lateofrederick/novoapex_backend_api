@@ -88,6 +88,8 @@ func schemas() obj {
 		"data": arr(obj{"type": "object", "description": "Items of the listed resource (see its schema)"}),
 		"meta": object(obj{"total": integer(), "page": integer(), "limit": integer(), "totalPages": integer()}),
 	})
+	s["CursorCustomersResponse"] = object(obj{"data": arr(ref("Customer")), "nextCursor": nstr(), "hasMore": boolean()})
+	s["CustomersListResponse"] = obj{"oneOf": []obj{ref("PaginatedResponse"), ref("CursorCustomersResponse")}}
 	s["HealthResult"] = object(obj{
 		"status":  enum("ok", "error", "shutting_down"),
 		"info":    obj{"type": "object", "additionalProperties": true},
@@ -98,8 +100,8 @@ func schemas() obj {
 	// --- request DTOs (zod schemas) ---------------------------------------
 	s["RequestOtpDto"] = input([]string{"phone"}, obj{
 		"phone":          obj{"type": "string", "minLength": 10, "description": "The WhatsApp phone number of the vendor (including country code, e.g. +233...)"},
-		"email":          obj{"type": "string", "format": "email", "description": "The email address to send the OTP to (required when deliveryMethod is email)"},
-		"deliveryMethod": obj{"type": "string", "enum": []string{"email", "whatsapp"}, "default": "email", "description": "How to deliver the OTP"},
+		"email":          obj{"type": "string", "format": "email", "description": "Legacy field; email login is disabled until verified email bindings are supported"},
+		"deliveryMethod": obj{"type": "string", "enum": []string{"whatsapp"}, "default": "whatsapp", "description": "Proves possession of the vendor phone through WhatsApp"},
 	})
 	s["VerifyOtpDto"] = input([]string{"phone", "code"}, obj{
 		"phone": obj{"type": "string", "minLength": 10},
@@ -274,7 +276,7 @@ func schemas() obj {
 	s["ConversationMessages"] = arr(obj{"oneOf": []obj{inboundItem, object(outboundItem)}})
 
 	s["DashboardSummary"] = object(obj{"pendingPayments": integer(), "activeHandoffs": integer(), "totalPayouts": describe(money(), "Sum of successful payments")})
-	s["AnalyticsOverview"] = object(obj{"rescuedLeads": integer(), "totalConversations": integer(), "averageResponseTimeMins": integer()})
+	s["AnalyticsOverview"] = object(obj{"rescuedLeads": integer(), "totalConversations": integer(), "averageResponseTimeMins": obj{"type": "integer", "description": "Rounded average first delivered free-form response time, last 30 days; 0 if no measured replies."}})
 	s["HandoffReasons"] = arr(object(obj{"reason": str(), "count": integer()}))
 	s["DemandProducts"] = arr(object(obj{"id": str(), "name": str(), "requestCount": integer()}))
 

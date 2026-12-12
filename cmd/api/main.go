@@ -27,6 +27,7 @@ import (
 	"github.com/novoapex/novoapex-backend-api/internal/integrations/paystack"
 	"github.com/novoapex/novoapex-backend-api/internal/integrations/whatsapp"
 	"github.com/novoapex/novoapex-backend-api/internal/observability"
+	"github.com/novoapex/novoapex-backend-api/internal/observability/metrics"
 	"github.com/novoapex/novoapex-backend-api/internal/queue"
 	"github.com/novoapex/novoapex-backend-api/internal/storage"
 )
@@ -70,6 +71,7 @@ func main() {
 		os.Exit(1)
 	}
 	defer pool.Close()
+	metrics.RegisterPool(pool)
 
 	rdb, err := db.NewRedis(db.RedisConfig{
 		Host:     cfg.RedisHost,

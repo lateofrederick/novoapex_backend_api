@@ -29,7 +29,6 @@ import (
 
 	"github.com/novoapex/novoapex-backend-api/internal/db/gen"
 	"github.com/novoapex/novoapex-backend-api/internal/httpx"
-	"github.com/novoapex/novoapex-backend-api/internal/money"
 	"github.com/novoapex/novoapex-backend-api/internal/storage"
 )
 
@@ -686,7 +685,3 @@ func s4p_nillableText(s *string) pgtype.Text {
 func s4p_textArg(s *string) any {
 	return s4p_nillableText(s)
 }
-
-// money.Number keeps wire parity for callers that need it; referenced so the
-// import survives refactors (price serialization flows through ep_num).
-var _ = money.Number{}

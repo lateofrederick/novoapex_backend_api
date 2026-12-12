@@ -1,8 +1,10 @@
 package handlers
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"math"
 	"net/http"
 	"time"
 
@@ -90,6 +92,14 @@ func customersList(pool *pgxpool.Pool) http.HandlerFunc {
 		if !ok {
 			return
 		}
+		if r.URL.Query().Has("cursor") {
+			customersCursorPage(w, r, q, bizID, pq.Limit)
+			return
+		}
+		if pq.Page > math.MaxInt32/pq.Limit+1 {
+			httpx.WriteError(w, r, httpx.NewHTTPException(http.StatusBadRequest, "Page exceeds supported offset; use cursor pagination"))
+			return
+		}
 
 		rows, err := q.ListCustomersByBusiness(r.Context(), gen.ListCustomersByBusinessParams{
 			BusinessID: bizID,
@@ -112,6 +122,54 @@ func customersList(pool *pgxpool.Pool) http.HandlerFunc {
 		}
 		_ = httpx.WritePaginated(w, http.StatusOK, data, int(total), pq.Page, pq.Limit)
 	}
+}
+
+type customerCursor struct {
+	Contact time.Time `json:"contact"`
+	ID      string    `json:"id"`
+}
+
+// Cursor mode is opt-in (?cursor= starts the scan). It avoids deep OFFSET and
+// the exact total count; existing page-based clients retain their envelope.
+func customersCursorPage(w http.ResponseWriter, r *http.Request, q *gen.Queries, businessID string, limit int) {
+	contact := pgtype.Timestamp{InfinityModifier: pgtype.Infinity, Valid: true}
+	id := ""
+	raw := r.URL.Query().Get("cursor")
+	if raw != "" {
+		var cursor customerCursor
+		bytes, err := base64.RawURLEncoding.DecodeString(raw)
+		if len(raw) > 2048 || err != nil || json.Unmarshal(bytes, &cursor) != nil || cursor.ID == "" || len(cursor.ID) > 256 || cursor.Contact.IsZero() {
+			httpx.WriteError(w, r, httpx.NewHTTPException(http.StatusBadRequest, "Invalid customer cursor"))
+			return
+		}
+		contact = pgtype.Timestamp{Time: cursor.Contact.UTC(), Valid: true}
+		id = cursor.ID
+	}
+	rows, err := q.ListCustomersAfter(r.Context(), gen.ListCustomersAfterParams{BusinessID: businessID, Column2: contact, Column3: id, Limit: int32(limit + 1)})
+	if err != nil {
+		httpx.WriteError(w, r, err)
+		return
+	}
+	hasMore := len(rows) > limit
+	if hasMore {
+		rows = rows[:limit]
+	}
+	data := make([]customerJSON, 0, len(rows))
+	for _, row := range rows {
+		data = append(data, ep_customer(row))
+	}
+	var next *string
+	if hasMore && len(rows) > 0 {
+		last := rows[len(rows)-1]
+		encoded, _ := json.Marshal(customerCursor{Contact: last.LastContactAt.Time.UTC(), ID: last.ID})
+		value := base64.RawURLEncoding.EncodeToString(encoded)
+		next = &value
+	}
+	_ = httpx.WriteJSON(w, http.StatusOK, struct {
+		Data       []customerJSON `json:"data"`
+		NextCursor *string        `json:"nextCursor"`
+		HasMore    bool           `json:"hasMore"`
+	}{data, next, hasMore})
 }
 
 // customersSummary ports CustomersService.getSummary (customers.service.ts:50-68):

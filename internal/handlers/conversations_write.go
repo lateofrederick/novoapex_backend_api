@@ -15,6 +15,7 @@ import (
 	"github.com/novoapex/novoapex-backend-api/internal/db/gen"
 	"github.com/novoapex/novoapex-backend-api/internal/httpx"
 	"github.com/novoapex/novoapex-backend-api/internal/outbound"
+	"github.com/novoapex/novoapex-backend-api/internal/queue"
 )
 
 // Conversation writes port apps/mobile-api/src/conversations (T4.18-T4.20):
@@ -26,8 +27,9 @@ import (
 
 // ConversationsWriteDeps carries the write subtree's collaborators.
 type ConversationsWriteDeps struct {
-	Pool *pgxpool.Pool
-	WA   outbound.Sender // WhatsApp Cloud API client used by /reply
+	Publisher queue.Publisher
+	Pool      *pgxpool.Pool
+	WA        outbound.Sender // WhatsApp Cloud API client used by /reply
 }
 
 // MountConversationsWrite registers takeover/release/reply on r.
@@ -35,7 +37,7 @@ func MountConversationsWrite(r chi.Router, d ConversationsWriteDeps) {
 	q := gen.New(d.Pool)
 	r.Post("/{id}/takeover", conversationTakeover(q))
 	r.Post("/{id}/release", conversationRelease(q))
-	r.Post("/{id}/reply", conversationReply(q, outbound.Deps{Pool: d.Pool, WA: d.WA}))
+	r.Post("/{id}/reply", conversationReply(q, outbound.Deps{Pool: d.Pool, WA: d.WA}, d.Publisher))
 }
 
 // conversationTakeover ports ConversationsService.takeover
@@ -109,7 +111,7 @@ func conversationRelease(q *gen.Queries) http.HandlerFunc {
 // assistant message of the same conversation that is still queued: the row is
 // written first (taking its place in the conversation's send order) and
 // delivered inline under the conversation's send lock.
-func conversationReply(q *gen.Queries, deps outbound.Deps) http.HandlerFunc {
+func conversationReply(q *gen.Queries, deps outbound.Deps, publisher queue.Publisher) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		bizID, ok := ep_businessID(w, r)
 		if !ok {
@@ -172,11 +174,19 @@ func conversationReply(q *gen.Queries, deps outbound.Deps) http.HandlerFunc {
 		}
 
 		if sendErr := outbound.Deliver(ctx, deps, row.ID, true); sendErr != nil {
+			pending, loadErr := wo_loadOutbound(context.WithoutCancel(ctx), deps.Pool, row.ID)
+			if loadErr == nil && (errors.Is(sendErr, outbound.ErrBusy) || pending.Status == "delivery_unknown" || pending.Status == "sending") {
+				if errors.Is(sendErr, outbound.ErrBusy) && publisher != nil {
+					_ = queue.PublishOutbound(ctx, publisher, row.ID)
+				}
+				_ = httpx.WriteJSON(w, http.StatusAccepted, wo_outboundJSON(pending))
+				return
+			}
 			// The source threw before persisting anything; drop the record so
 			// an undelivered reply never shows in the thread or in the
 			// assistant's conversation history.
 			if _, derr := deps.Pool.Exec(context.WithoutCancel(ctx),
-				`DELETE FROM outbound_messages WHERE id = $1`, row.ID); derr != nil {
+				`DELETE FROM outbound_messages WHERE id = $1 AND status IN ('pending','failed')`, row.ID); derr != nil {
 				slog.ErrorContext(ctx, "Failed to remove undelivered vendor reply",
 					"outboundMessageId", row.ID, "error", derr.Error())
 			}

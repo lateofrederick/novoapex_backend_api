@@ -42,12 +42,6 @@ func (i isoTime) MarshalJSON() ([]byte, error) {
 	return []byte(i.Time.UTC().Format(`"2006-01-02T15:04:05.000Z07:00"`)), nil
 }
 
-// ep_periodISO formats a date_trunc bucket exactly like RevenueService's
-// r.period.toISOString() (revenue.service.ts:118).
-func ep_periodISO(t time.Time) string {
-	return t.UTC().Format("2006-01-02T15:04:05.000Z07:00")
-}
-
 // ep_text unwraps a nullable text column to a nilable pointer so nulls stay
 // null on the wire (Prisma emits explicit null keys, never omits them).
 func ep_text(t pgtype.Text) *string {

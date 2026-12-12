@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -52,7 +53,12 @@ func buildRouter(d routerDeps) (*httpx.Kernel, func() error, error) {
 	cfg := d.cfg
 	closer := func() error { return nil }
 
-	kernel := httpx.New(d.middleware...)
+	trusted, err := httpx.TrustedProxies(strings.FieldsFunc(cfg.TrustedProxyCIDRs, func(r rune) bool { return r == ',' || r == ' ' }))
+	if err != nil {
+		return nil, closer, err
+	}
+	middleware := append([]func(http.Handler) http.Handler{trusted}, d.middleware...)
+	kernel := httpx.New(middleware...)
 	kernel.MountHealth(httpx.HealthDeps{
 		DB:    httpx.NewPGPinger(d.pool),
 		Redis: httpx.NewRedisPinger(d.rdb),
@@ -67,14 +73,14 @@ func buildRouter(d routerDeps) (*httpx.Kernel, func() error, error) {
 	// principal's businessId from the database (JwtStrategy.validate).
 	requireAuth := auth.Middleware(cfg.JWTSecret, nil)
 	resolveBusiness := auth.ResolveBusiness(handlers.BusinessIDByOwnerPhone(d.pool), httpx.WriteError)
-	globalThrottle := httpx.NewThrottler("global", globalThrottleLimit, time.Minute).PerRouteMiddleware
+	globalThrottle := httpx.NewThrottler("global", globalThrottleLimit, time.Minute).WithRedis(d.rdb).PerRouteMiddleware
 
 	if !d.mobileOnly {
 		// Public ingest: provider webhooks carry their own signatures and skip
 		// throttling (@SkipThrottle) — Meta and Paystack burst from few IPs.
 		handlers.MountWebhooks(kernel.Router, handlers.WebhookDeps{
-			Pool:           d.pool,
-			Publisher:      d.publisher,
+			Pool: d.pool,
+			// Worker dispatches the durable inbox; provider ACK never waits on Redis.
 			AppSecret:      cfg.WhatsAppAppSecret,
 			VerifyToken:    cfg.WhatsAppVerifyToken,
 			PaystackSecret: cfg.PaystackSecretKey,
@@ -102,12 +108,13 @@ func buildRouter(d routerDeps) (*httpx.Kernel, func() error, error) {
 			return r.URL.Path == "/auth/request-otp" || r.URL.Path == "/auth/verify-otp"
 		}))
 		handlers.MountAuth(a, handlers.AuthDeps{
-			Redis:      auth.NewGoRedisAdapter(d.rdb),
-			Pool:       d.pool,
-			Secret:     cfg.JWTSecret,
-			Mailer:     otpMailer{cfg: smtp.Config{Host: cfg.SMTPHost, Port: cfg.SMTPPort, User: cfg.SMTPUser, Pass: cfg.SMTPPass}},
-			WhatsApp:   waSender{c: d.wa},
-			WhatsAppID: cfg.WhatsAppPhoneNumberID,
+			Redis:          auth.NewGoRedisAdapter(d.rdb),
+			RateLimitRedis: d.rdb,
+			Pool:           d.pool,
+			Secret:         cfg.JWTSecret,
+			Mailer:         otpMailer{cfg: smtp.Config{Host: cfg.SMTPHost, Port: cfg.SMTPPort, User: cfg.SMTPUser, Pass: cfg.SMTPPass}},
+			WhatsApp:       waSender{c: d.wa},
+			WhatsAppID:     cfg.WhatsAppPhoneNumberID,
 		})
 	})
 
@@ -141,7 +148,7 @@ func buildRouter(d routerDeps) (*httpx.Kernel, func() error, error) {
 		v.Mount("/inbox", handlers.NewInbox(d.pool))
 		v.Route("/conversations", func(cr chi.Router) {
 			cr.Mount("/", handlers.NewConversations(d.pool))
-			handlers.MountConversationsWrite(cr, handlers.ConversationsWriteDeps{
+			handlers.MountConversationsWrite(cr, handlers.ConversationsWriteDeps{Publisher: d.publisher,
 				Pool: d.pool,
 				WA:   d.wa,
 			})

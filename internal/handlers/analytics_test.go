@@ -78,9 +78,20 @@ func TestAnalyticsOverview(t *testing.T) {
 	if body["totalConversations"] != json_Number("2") {
 		t.Errorf("totalConversations = %v", body["totalConversations"])
 	}
-	if body["averageResponseTimeMins"] != json_Number("5") {
-		t.Errorf("stub averageResponseTimeMins = %v, want literal 5", body["averageResponseTimeMins"])
+	if body["averageResponseTimeMins"] != json_Number("0") {
+		t.Errorf("unobserved averageResponseTimeMins = %v, want 0", body["averageResponseTimeMins"])
 	}
+	if _, err := e.DB.Exec(`INSERT INTO inbound_messages(id,whatsapp_message_id,sender_phone,recipient_phone,message_type,raw_payload,business_id,conversation_id,timestamp) VALUES('analytics-in','analytics-in',$1,$2,'text','{}',$3,'cv_esc',$4)`, cust.Phone, biz.WhatsAppPhoneNumberID, biz.ID, now.Add(-10*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.DB.Exec(`INSERT INTO outbound_messages(id,recipient_phone,message_type,text_content,raw_payload,status,business_id,conversation_id,created_at) VALUES('analytics-out',$1,'text','reply','{}','sent',$2,'cv_esc',$3)`, cust.Phone, biz.ID, now.Add(-5*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	measured := ep_do(t, NewAnalytics(e.Pool), http.MethodGet, "/overview", &auth.Claims{Phone: biz.OwnerPhone, BusinessID: biz.ID})
+	if got := ep_decode(t, measured)["averageResponseTimeMins"]; got != json_Number("5") {
+		t.Fatalf("measured response minutes=%v want5", got)
+	}
+
 }
 
 // T2.24 GET /analytics/handoff-reasons

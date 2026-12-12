@@ -199,7 +199,7 @@ func operations(opts Options) []operation {
 
 		// auth
 		{method: "post", path: "/auth/request-otp", tag: "auth", public: true, summary: "Send a one-time login code",
-			description: "Delivers a 6-digit code (valid 5 minutes) by email or WhatsApp. Limited to 5 requests per minute per IP.",
+			description: "Delivers a 6-digit code (valid 5 minutes) to the vendor phone through WhatsApp. Caller-chosen email login is rejected. Limited to 5 requests per minute per IP.",
 			body:        jsonBody("RequestOtpDto"),
 			responses:   responses("200", respJSON("OTP sent", "MessageResponse"), "400", errValidation, "429", errThrottled)},
 		{method: "post", path: "/auth/verify-otp", tag: "auth", public: true, summary: "Exchange a code for a session token",
@@ -267,8 +267,8 @@ func operations(opts Options) []operation {
 			responses: vendor("200", "Deleted", "MessageResponse", "404", errNotFound)},
 
 		// customers
-		{method: "get", path: "/customers", tag: "customers", summary: "List customers (most recent contact first)", params: pagination,
-			responses: vendor("200", "Paginated customers", "PaginatedResponse", "400", errValidation)},
+		{method: "get", path: "/customers", tag: "customers", summary: "List customers (most recent contact first)", params: append(pagination, query("cursor", "Opt-in seek pagination. Empty starts; follow nextCursor. Returns data,nextCursor,hasMore without total/page.", str())),
+			responses: vendor("200", "Page or cursor customer list", "CustomersListResponse", "400", errValidation)},
 		{method: "get", path: "/customers/summary", tag: "customers", summary: "Customer totals",
 			responses: vendor("200", "Total and new-in-30-days counts", "CustomersSummary")},
 		{method: "get", path: "/customers/{id}", tag: "customers", summary: "Customer with CRM profile", params: id("Customer"),
@@ -303,7 +303,7 @@ func operations(opts Options) []operation {
 		{method: "post", path: "/conversations/{id}/reply", tag: "inbox", summary: "Reply to the customer", params: id("Conversation"),
 			description: "The message is queued for delivery. Outside WhatsApp's 24-hour customer-service window it is recorded with status failed_24h_window_closed and not sent.",
 			body:        jsonBody("ReplyDto"),
-			responses:   vendor("201", "Outbound message record", "OutboundMessage", "400", errValidation, "404", errNotFound)},
+			responses:   vendor("201", "Outbound message record", "OutboundMessage", "202", respJSON("Pending or delivery outcome unknown; do not blindly resend", "OutboundMessage"), "400", errValidation, "404", errNotFound)},
 
 		// analytics
 		{method: "get", path: "/dashboard/summary", tag: "analytics", summary: "Dashboard headline numbers",
@@ -321,8 +321,8 @@ func operations(opts Options) []operation {
 		{method: "get", path: "/payouts/history", tag: "payouts", summary: "Payout history", params: pagination,
 			responses: vendor("200", "Paginated payouts", "PaginatedResponse", "400", errValidation)},
 		{method: "post", path: "/payouts/request", tag: "payouts", summary: "Withdraw to mobile money / bank", body: jsonBody("RequestPayoutDto"),
-			description: "Funds are reserved atomically before the transfer; a failed transfer releases them.",
-			responses:   vendor("201", "Payout record", "Payout", "400", respJSON("Validation failed, insufficient balance, or transfer failure", "ErrorEnvelope"))},
+			description: "Funds are reserved atomically before the transfer; only a definitive failed transfer releases them. Ambiguous outcomes return 202PENDING and retain the reservation.",
+			responses:   vendor("201", "Payout record", "Payout", "202", respJSON("Awaiting provider confirmation; funds remain reserved", "Payout"), "400", respJSON("Validation failed, insufficient balance, or transfer failure", "ErrorEnvelope"))},
 
 		// messages
 		{method: "post", path: "/messages/send/text", tag: "messages", summary: "Send a free-form WhatsApp text",
@@ -342,17 +342,17 @@ func operations(opts Options) []operation {
 			},
 			responses: responses("200", obj{"description": "The raw challenge", "content": obj{"text/html": obj{"schema": obj{"type": "string"}}}}, "403", respJSON("Verification failed", "ErrorEnvelope"))},
 		{method: "post", path: "/webhooks/whatsapp", tag: "webhooks", public: true, summary: "Inbound WhatsApp messages",
-			description: "Verified with X-Hub-Signature-256 when WHATSAPP_APP_SECRET is set. Each message is deduplicated and processed asynchronously.",
-			params:      []obj{{"name": "X-Hub-Signature-256", "in": "header", "required": false, "schema": obj{"type": "string"}, "description": "sha256=<hex HMAC of the raw body>"}},
+			description: "Requires X-Hub-Signature-256 and configured WHATSAPP_APP_SECRET. Database inbox commits before acknowledgment; Redis publication retries asynchronously.",
+			params:      []obj{{"name": "X-Hub-Signature-256", "in": "header", "required": true, "schema": obj{"type": "string"}, "description": "sha256=<hex HMAC of the raw body>"}},
 			body:        obj{"required": true, "content": obj{"application/json": obj{"schema": obj{"type": "object", "description": "Meta Cloud API webhook payload"}}}},
-			responses:   responses("200", respJSON("Accepted", "StatusOk"), "403", respJSON("Invalid signature", "ErrorEnvelope"))},
+			responses:   responses("200", respJSON("Accepted", "StatusOk"), "403", respJSON("Invalid signature", "ErrorEnvelope"), "503", respJSON("Signing configuration or durable intake unavailable", "ErrorEnvelope"))},
 		{method: "post", path: "/webhooks/payments/{provider}", tag: "webhooks", public: true, summary: "Payment provider webhook",
 			params: []obj{
 				{"name": "provider", "in": "path", "required": true, "schema": obj{"type": "string", "enum": opts.paymentProviders()}},
 				{"name": "X-Paystack-Signature", "in": "header", "required": false, "schema": obj{"type": "string"}, "description": "Hex HMAC-SHA512 of the raw body"},
 			},
 			body:      obj{"required": true, "content": obj{"application/json": obj{"schema": obj{"type": "object", "description": "Provider event payload"}}}},
-			responses: responses("200", respJSON("Accepted", "StatusOk"), "400", respJSON("Unknown provider or invalid signature", "ProviderError"), "500", respJSON("Server configuration error", "ProviderError"))},
+			responses: responses("200", respJSON("Accepted", "StatusOk"), "400", respJSON("Unknown provider or invalid signature", "ProviderError"), "500", respJSON("Server configuration error", "ProviderError"), "503", respJSON("Durable intake unavailable; retry", "ProviderError"))},
 	}
 }
 
