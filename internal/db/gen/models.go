@@ -300,6 +300,8 @@ type Business struct {
 	TemplateLanguage          string           `json:"template_language"`
 	NewArrivalsTemplateName   pgtype.Text      `json:"new_arrivals_template_name"`
 	LastNewArrivalsNotifiedAt pgtype.Timestamp `json:"last_new_arrivals_notified_at"`
+	Email                     pgtype.Text      `json:"email"`
+	PhoneVerifiedAt           pgtype.Timestamp `json:"phone_verified_at"`
 }
 
 type BusinessLocation struct {

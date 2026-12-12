@@ -54,13 +54,14 @@ func (f *s3FakeRedis) VerifyOTP(_ context.Context, phone, code string) (bool, er
 		f.calls = append(f.calls, fmt.Sprintf("EXPIRE %s %d", attemptsKey, int(auth.OTPTTL.Seconds())))
 		f.expires[attemptsKey] = time.Now().Add(auth.OTPTTL)
 	}
-	if attempts > auth.MaxAttempts || stored == code {
+	matched := auth.ConstantTimeDigestEqual(stored, auth.HashCode("", phone, code))
+	if attempts > auth.MaxAttempts || matched {
 		f.calls = append(f.calls, fmt.Sprintf("DEL %v", []string{codeKey, attemptsKey}))
 		delete(f.strings, codeKey)
 		delete(f.strings, attemptsKey)
 		delete(f.expires, codeKey)
 		delete(f.expires, attemptsKey)
-		return attempts <= auth.MaxAttempts && stored == code, nil
+		return attempts <= auth.MaxAttempts && matched, nil
 	}
 	return false, nil
 }
@@ -150,10 +151,11 @@ func TestS3_Generate_MatchesNodeContract(t *testing.T) {
 		t.Fatalf("code %q outside randomInt(100000,1000000) range", code)
 	}
 
-	// MULTI shape: SET otp:<phone> <code> EX 300 + DEL otp:attempts:<phone>
+	// MULTI shape: SET otp:<phone> <hmac-digest> EX 300 + DEL otp:attempts:<phone>
+	wantDigest := auth.HashCode("", "+233200000001", code)
 	want := fmt.Sprintf(
 		"MULTI [SET %s %s EX 300; DEL [%s]]",
-		auth.OTPCodeKey("+233200000001"), code, auth.OTPAttemptsKey("+233200000001"))
+		auth.OTPCodeKey("+233200000001"), wantDigest, auth.OTPAttemptsKey("+233200000001"))
 	if len(fake.calls) != 1 || fake.calls[0] != want {
 		t.Fatalf("redis calls = %v, want exactly [%s]", fake.calls, want)
 	}

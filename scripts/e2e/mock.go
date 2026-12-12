@@ -65,6 +65,7 @@ type waMessage struct {
 	ImageLink     string
 	Caption       string
 	Template      string
+	TemplateCode  string
 }
 
 type llmCall struct {
@@ -236,7 +237,14 @@ func (m *providerMock) graph(w http.ResponseWriter, r *http.Request) {
 			Caption string `json:"caption"`
 		} `json:"image"`
 		Template struct {
-			Name string `json:"name"`
+			Name       string `json:"name"`
+			Components []struct {
+				Type       string `json:"type"`
+				Parameters []struct {
+					Type string `json:"type"`
+					Text string `json:"text"`
+				} `json:"parameters"`
+			} `json:"components"`
 		} `json:"template"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Product != "whatsapp" {
@@ -247,13 +255,20 @@ func (m *providerMock) graph(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": map[string]any{"message": "(#131047) Re-engagement message"}})
 		return
 	}
+	templateCode := ""
+	for _, c := range body.Template.Components {
+		if c.Type == "body" && len(c.Parameters) > 0 {
+			templateCode = c.Parameters[0].Text
+			break
+		}
+	}
 	m.mu.Lock()
 	if traceID, _, ok := strings.Cut(r.Header.Get("Sentry-Trace"), "-"); ok {
 		m.metaTraceID = append(m.metaTraceID, traceID)
 	}
 	m.sent = append(m.sent, waMessage{
 		PhoneNumberID: parts[1], To: body.To, Type: body.Type, Text: body.Text.Body,
-		ImageLink: body.Image.Link, Caption: body.Image.Caption, Template: body.Template.Name,
+		ImageLink: body.Image.Link, Caption: body.Image.Caption, Template: body.Template.Name, TemplateCode: templateCode,
 	})
 	n := len(m.sent)
 	m.mu.Unlock()

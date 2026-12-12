@@ -6,9 +6,10 @@
 
 -- BusinessesService.create: INSERT with caller-supplied owner_phone;
 -- businesses_owner_phone_key is the 409 backstop for the pre-check race.
+-- Records phone_verified_at because the caller just proved phone ownership via OTP.
 -- name: CreateBusiness :one
-INSERT INTO businesses (id, name, whatsapp_phone_number_id, owner_phone, currency, category, location, updated_at)
-VALUES ($1, $2, $3, $4, $5, $6, $7, CURRENT_TIMESTAMP)
+INSERT INTO businesses (id, name, whatsapp_phone_number_id, owner_phone, currency, category, location, email, phone_verified_at, updated_at)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
 RETURNING *;
 
 -- ProductsService.create: spread dto + businessId, include images(position asc).

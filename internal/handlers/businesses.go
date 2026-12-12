@@ -9,14 +9,18 @@ package handlers
 // prefix, so routes below are declared relative to /businesses.
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
+	"strings"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/novoapex/novoapex-backend-api/internal/auth"
@@ -24,15 +28,15 @@ import (
 	"github.com/novoapex/novoapex-backend-api/internal/httpx"
 )
 
-// BusinessesDeps carries everything POST /businesses needs.
+// BusinessesDeps carries everything /businesses needs.
 type BusinessesDeps struct {
 	Pool *pgxpool.Pool
 }
 
-// MountBusinesses attaches POST /businesses on the given router (mirroring
-// BusinessesController; one route today).
+// MountBusinesses attaches POST /businesses and PATCH /businesses on the given router.
 func MountBusinesses(r chi.Router, deps BusinessesDeps) {
 	r.Post("/", s4p_businessCreate(deps.Pool))
+	r.Patch("/", s4p_businessUpdate(deps.Pool))
 }
 
 // businessJSON renders a full Prisma business row key-for-key (camelCase,
@@ -50,6 +54,8 @@ type businessJSON struct {
 	ConfirmationDelayHours    int32    `json:"confirmationDelayHours"`
 	Location                  *string  `json:"location"`
 	OwnerPhone                string   `json:"ownerPhone"`
+	Email                     *string  `json:"email"`
+	PhoneVerifiedAt           *isoTime `json:"phoneVerifiedAt"`
 	PaystackRecipientCode     *string  `json:"paystackRecipientCode"`
 	PaymentCallbackURL        *string  `json:"paymentCallbackUrl"`
 	TemplateLanguage          string   `json:"templateLanguage"`
@@ -70,6 +76,8 @@ func s4p_mapBusiness(b gen.Business) businessJSON {
 		ConfirmationDelayHours:    b.ConfirmationDelayHours,
 		Location:                  ep_text(b.Location),
 		OwnerPhone:                b.OwnerPhone,
+		Email:                     ep_text(b.Email),
+		PhoneVerifiedAt:           epISOPtr(b.PhoneVerifiedAt),
 		PaystackRecipientCode:     ep_text(b.PaystackRecipientCode),
 		PaymentCallbackURL:        ep_text(b.PaymentCallbackUrl),
 		TemplateLanguage:          b.TemplateLanguage,
@@ -98,13 +106,14 @@ func s4p_businessCreate(pool *pgxpool.Pool) http.HandlerFunc {
 		}
 
 		// CreateBusinessSchema: name min(2), currency default('GHS'),
-		// whatsappPhoneNumberId min(5), category/location optional strings.
-		issues := make([]httpx.FieldIssue, 0, 4)
+		// whatsappPhoneNumberId min(5), category/location/email optional strings.
+		issues := make([]httpx.FieldIssue, 0, 5)
 		name := s4p_reqString(&issues, "name", m["name"], 2)
 		currency := s4p_optString(&issues, "currency", m["currency"])
 		waPhoneID := s4p_reqString(&issues, "whatsappPhoneNumberId", m["whatsappPhoneNumberId"], 5)
 		category := s4p_optString(&issues, "category", m["category"])
 		location := s4p_optString(&issues, "location", m["location"])
+		email := s4p_optEmail(&issues, "email", m["email"])
 		if len(issues) > 0 {
 			httpx.WriteZodValidationError(w, issues)
 			return
@@ -133,6 +142,7 @@ func s4p_businessCreate(pool *pgxpool.Pool) http.HandlerFunc {
 			Currency:              currencyVal,
 			Category:              s4p_nillableText(category),
 			Location:              s4p_nillableText(location),
+			Email:                 s4p_nillableText(email),
 		})
 		if err != nil {
 			var pgErr *pgconn.PgError
@@ -147,6 +157,116 @@ func s4p_businessCreate(pool *pgxpool.Pool) http.HandlerFunc {
 
 		_ = httpx.WriteJSON(w, http.StatusCreated, s4p_mapBusiness(created))
 	}
+}
+
+func s4p_businessUpdate(pool *pgxpool.Pool) http.HandlerFunc {
+	q := gen.New(pool)
+	return func(w http.ResponseWriter, r *http.Request) {
+		claims, ok := auth.FromContext(r.Context())
+		if !ok || claims.Phone == "" {
+			httpx.WriteError(w, r, httpx.NewHTTPException(http.StatusUnauthorized, "Unauthorized"))
+			return
+		}
+		businessID := claims.BusinessID
+		if businessID == "" {
+			b, err := q.ListBusinessesByOwnerPhone(r.Context(), claims.Phone)
+			if errors.Is(err, pgx.ErrNoRows) {
+				httpx.WriteError(w, r, httpx.NewHTTPException(http.StatusNotFound, "Business not found"))
+				return
+			}
+			if err != nil {
+				httpx.WriteError(w, r, err)
+				return
+			}
+			businessID = b.ID
+		}
+
+		m, ok := s4p_rawBody(w, r)
+		if !ok {
+			return
+		}
+
+		var issues []httpx.FieldIssue
+		var params gen.UpdateBusinessParams
+		params.ID = businessID
+
+		if v, present := m["name"]; present && !isJSONNull(v) {
+			n := s4p_reqString(&issues, "name", v, 2)
+			if n != nil {
+				params.Name = pgtype.Text{String: *n, Valid: true}
+			}
+		}
+		if v, present := m["currency"]; present && !isJSONNull(v) {
+			c := s4p_optString(&issues, "currency", v)
+			if c != nil && strings.TrimSpace(*c) != "" {
+				params.Currency = pgtype.Text{String: strings.TrimSpace(*c), Valid: true}
+			}
+		}
+		if v, present := m["category"]; present {
+			params.SetCategory = true
+			if !isJSONNull(v) {
+				c := s4p_optString(&issues, "category", v)
+				params.Category = s4p_nillableText(c)
+			}
+		}
+		if v, present := m["location"]; present {
+			params.SetLocation = true
+			if !isJSONNull(v) {
+				l := s4p_optString(&issues, "location", v)
+				params.Location = s4p_nillableText(l)
+			}
+		}
+		if v, present := m["email"]; present {
+			params.SetEmail = true
+			if !isJSONNull(v) {
+				e := s4p_optEmail(&issues, "email", v)
+				params.Email = s4p_nillableText(e)
+			}
+		}
+		if len(issues) > 0 {
+			httpx.WriteZodValidationError(w, issues)
+			return
+		}
+
+		updated, err := q.UpdateBusiness(r.Context(), params)
+		if errors.Is(err, pgx.ErrNoRows) {
+			httpx.WriteError(w, r, httpx.NewHTTPException(http.StatusNotFound, "Business not found"))
+			return
+		}
+		if err != nil {
+			httpx.WriteError(w, r, err)
+			return
+		}
+		_ = httpx.WriteJSON(w, http.StatusOK, s4p_mapBusiness(updated))
+	}
+}
+
+func isJSONNull(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	return len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null"))
+}
+
+func s4p_optEmail(issues *[]httpx.FieldIssue, field string, raw json.RawMessage) *string {
+	if isJSONNull(raw) {
+		return nil
+	}
+	s := s4p_optString(issues, field, raw)
+	if s == nil {
+		return nil
+	}
+	trimmed := strings.TrimSpace(*s)
+	if trimmed == "" {
+		return nil
+	}
+	if !auth_isEmail(trimmed) {
+		*issues = append(*issues, httpx.FieldIssue{
+			Code:    "invalid_format",
+			Path:    field,
+			Message: "Invalid email address",
+		})
+		return nil
+	}
+	return &trimmed
 }
 
 func s4p_conflict(w http.ResponseWriter, r *http.Request) {

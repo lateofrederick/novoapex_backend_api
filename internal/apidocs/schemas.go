@@ -99,12 +99,19 @@ func schemas() obj {
 
 	// --- request DTOs (zod schemas) ---------------------------------------
 	s["RequestOtpDto"] = input([]string{"phone"}, obj{
-		"phone":          obj{"type": "string", "minLength": 10, "description": "The WhatsApp phone number of the vendor (including country code, e.g. +233...)"},
-		"email":          obj{"type": "string", "format": "email", "description": "Legacy field; email login is disabled until verified email bindings are supported"},
-		"deliveryMethod": obj{"type": "string", "enum": []string{"whatsapp"}, "default": "whatsapp", "description": "Proves possession of the vendor phone through WhatsApp"},
+		"phone":          obj{"type": "string", "description": "Valid E.164 Ghana mobile number (e.g. +233241234567)"},
+		"channel":        obj{"type": "string", "enum": []string{"whatsapp", "sms"}, "default": "whatsapp", "description": "Delivery channel; takes precedence over deliveryMethod when present"},
+		"deliveryMethod": obj{"type": "string", "enum": []string{"whatsapp", "sms", "email"}, "default": "whatsapp", "description": "Legacy alias for channel"},
+		"email":          obj{"type": "string", "format": "email", "description": "Legacy field; only accepted when ALLOW_LEGACY_EMAIL_OTP is enabled"},
+	})
+	s["RequestOtpResponse"] = object(obj{
+		"message":     str(),
+		"channel":     enum("whatsapp", "sms", "email"),
+		"expiresIn":   integer(),
+		"resendAfter": integer(),
 	})
 	s["VerifyOtpDto"] = input([]string{"phone", "code"}, obj{
-		"phone": obj{"type": "string", "minLength": 10},
+		"phone": obj{"type": "string", "description": "Valid E.164 Ghana mobile number"},
 		"code":  obj{"type": "string", "minLength": 6, "maxLength": 6},
 	})
 	s["CreateBusinessDto"] = input([]string{"name", "whatsappPhoneNumberId"}, obj{
@@ -113,6 +120,14 @@ func schemas() obj {
 		"whatsappPhoneNumberId": obj{"type": "string", "minLength": 5},
 		"category":              str(),
 		"location":              str(),
+		"email":                 obj{"type": "string", "format": "email"},
+	})
+	s["UpdateBusinessDto"] = input(nil, obj{
+		"name":     obj{"type": "string", "minLength": 2},
+		"currency": str(),
+		"category": nstr(),
+		"location": nstr(),
+		"email":    nstr(),
 	})
 	productFields := func() obj {
 		return obj{
@@ -176,7 +191,7 @@ func schemas() obj {
 
 	// --- response entities -------------------------------------------------
 	business := obj{
-		"id": str(), "name": str(), "ownerPhone": str(), "whatsappPhoneNumberId": str(),
+		"id": str(), "name": str(), "ownerPhone": str(), "email": nstr(), "phoneVerifiedAt": ndt(), "whatsappPhoneNumberId": str(),
 		"createdAt": dt(), "updatedAt": dt(), "currency": str(), "category": nstr(), "location": nstr(),
 		"assistantEnabled": boolean(), "confirmationDelayHours": integer(), "paystackRecipientCode": nstr(),
 		"paymentCallbackUrl": nstr(), "templateLanguage": str(), "newArrivalsTemplateName": nstr(),

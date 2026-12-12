@@ -59,7 +59,7 @@ func s3StartRedis(t *testing.T) *redis.Client {
 
 func TestS3_OTPAgainstRealRedis(t *testing.T) {
 	rdb := s3StartRedis(t)
-	store := auth.NewGoRedisAdapter(rdb)
+	store := auth.NewGoRedisAdapterWithSecret(rdb, "test-hmac-secret-32-chars-minimum!")
 	ctx := context.Background()
 	const phone = "+233200000100"
 
@@ -71,10 +71,11 @@ func TestS3_OTPAgainstRealRedis(t *testing.T) {
 		t.Fatalf("code %q not 6 digits", code)
 	}
 
-	// Raw redis view: code stored with ~300s TTL; no attempts key.
+	// Raw redis view: HMAC-SHA256 digest stored (never plaintext) with ~300s TTL; no attempts key.
 	got, err := rdb.Get(ctx, auth.OTPCodeKey(phone)).Result()
-	if err != nil || got != code {
-		t.Fatalf("GET otp key = (%q,%v), want code", got, err)
+	wantDigest := auth.HashCode("test-hmac-secret-32-chars-minimum!", phone, code)
+	if err != nil || got != wantDigest || got == code {
+		t.Fatalf("GET otp key = (%q,%v), want HMAC digest %q (never plaintext %q)", got, err, wantDigest, code)
 	}
 	ttl, err := rdb.TTL(ctx, auth.OTPCodeKey(phone)).Result()
 	if err != nil || ttl <= 0 || ttl > auth.OTPTTL {
@@ -84,46 +85,104 @@ func TestS3_OTPAgainstRealRedis(t *testing.T) {
 		t.Fatal("attempts key must not exist after Generate")
 	}
 
-	// Wrong codes 1..5 keep the code alive.
+	// Wrong codes 1..4 keep the code alive; 5th wrong code burns the active code.
 	for i := 1; i <= auth.MaxAttempts; i++ {
 		ok, err := auth.Verify(ctx, store, phone, "000000")
 		if err != nil || ok {
 			t.Fatalf("wrong attempt %d = (%v,%v)", i, ok, err)
 		}
 	}
-	attemptsTTL, _ := rdb.TTL(ctx, auth.OTPAttemptsKey(phone)).Result()
-	if attemptsTTL <= 0 {
-		t.Fatalf("attempts TTL misaligned: %v", attemptsTTL)
-	}
-
-	// Sixth attempt — even the correct code — burns both keys.
-	ok, err := auth.Verify(ctx, store, phone, code)
-	if err != nil || ok {
-		t.Fatalf("6th attempt with correct code = (%v,%v), want false", ok, err)
-	}
 	if n, _ := rdb.Exists(ctx, auth.OTPCodeKey(phone), auth.OTPAttemptsKey(phone)).Result(); n != 0 {
-		t.Fatal("burn must delete both keys")
+		t.Fatal("5th wrong attempt must burn active code and per-code attempts key")
 	}
 
-	// Fresh generate resets the attempt counter (MULTI SET+DEL).
-	if _, err := auth.Generate(ctx, store, phone); err != nil {
+	// Resending a fresh code resets per-code attempts, NOT the cross-resend failure counter.
+	freshCode, err := auth.Generate(ctx, store, phone)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := auth.Verify(ctx, store, phone, "000000"); err != nil {
+	// 5 more wrong attempts across the resent code reaches 10 total -> 1h lockout.
+	var lockErr *auth.ErrOTPLockedOut
+	for i := 1; i <= auth.MaxAttempts; i++ {
+		ok, err := auth.Verify(ctx, store, phone, "000000")
+		if ok {
+			t.Fatalf("wrong attempt %d accepted", i)
+		}
+		if i < auth.MaxAttempts && err != nil {
+			t.Fatalf("unexpected error before 10th failure: %v", err)
+		}
+		if i == auth.MaxAttempts {
+			if err == nil {
+				t.Fatal("10th wrong attempt across resends must trigger lockout")
+			}
+			var okCast bool
+			lockErr, okCast = err.(*auth.ErrOTPLockedOut)
+			if !okCast || lockErr.RetryAfter <= 0 {
+				t.Fatalf("want *ErrOTPLockedOut with RetryAfter > 0, got %T %v", err, err)
+			}
+		}
+	}
+
+	// Resending again must NOT clear lockout; even the brand-new valid code is locked out.
+	newCode, err := auth.Generate(ctx, store, phone)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := auth.Generate(ctx, store, phone); err != nil {
+	ok, err := auth.Verify(ctx, store, phone, newCode)
+	if ok || err == nil {
+		t.Fatalf("resend must not clear lockout: ok=%v err=%v", ok, err)
+	}
+	_ = freshCode
+
+	// A separate phone number verifies cleanly with its own code.
+	const phone2 = "+233200000101"
+	code2, err := auth.Generate(ctx, store, phone2)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if n, _ := rdb.Exists(ctx, auth.OTPAttemptsKey(phone)).Result(); n != 0 {
-		t.Fatal("Generate must DEL the attempts key atomically with SET")
-	}
-	ok, err = auth.Verify(ctx, store, phone, func() string {
-		c, _ := rdb.Get(ctx, auth.OTPCodeKey(phone)).Result()
-		return c
-	}())
+	ok, err = auth.Verify(ctx, store, phone2, code2)
 	if err != nil || !ok {
-		t.Fatalf("fresh code must verify (%v,%v); counter reset works", ok, err)
+		t.Fatalf("fresh phone2 code must verify (%v,%v)", ok, err)
+	}
+	_ = newCode
+}
+
+func TestOTPPerPhoneSendLimitsAndSMSCap(t *testing.T) {
+	rdb := s3StartRedis(t)
+	store := auth.NewGoRedisAdapterWithSecret(rdb, "secret")
+	ctx := context.Background()
+	const phone = "+233241234567"
+
+	// 1st send succeeds; immediate 2nd hits 30s cooldown.
+	if retry, err := store.CheckAndRecordSend(ctx, phone); err != nil || retry != 0 {
+		t.Fatalf("1st send = (%d, %v), want (0, nil)", retry, err)
+	}
+	if retry, err := store.CheckAndRecordSend(ctx, phone); err != nil || retry <= 0 || retry > 30 {
+		t.Fatalf("2nd send during cooldown = (%d, %v), want (1..30, nil)", retry, err)
+	}
+
+	// Simulate cooldown expiry 4 more times -> 5 total in 1h allowed, 6th blocked by hourly cap.
+	for i := 2; i <= auth.OTPMaxSendsPerHour; i++ {
+		_ = rdb.Del(ctx, auth.OTPCooldownKey(phone)).Err()
+		if retry, err := store.CheckAndRecordSend(ctx, phone); err != nil || retry != 0 {
+			t.Fatalf("send %d = (%d, %v), want (0, nil)", i, retry, err)
+		}
+	}
+	_ = rdb.Del(ctx, auth.OTPCooldownKey(phone)).Err()
+	if retry, err := store.CheckAndRecordSend(ctx, phone); err != nil || retry <= 0 {
+		t.Fatalf("6th send in 1h = (%d, %v), want (>0, nil)", retry, err)
+	}
+
+	// Global daily SMS cap: cap=2 allows 2, rejects 3rd.
+	for i := 1; i <= 2; i++ {
+		allowed, count, err := store.CheckAndRecordSMSDailyCap(ctx, 2)
+		if err != nil || !allowed || count != int64(i) {
+			t.Fatalf("sms cap %d = (%v, %d, %v), want (true, %d, nil)", i, allowed, count, err, i)
+		}
+	}
+	allowed, count, err := store.CheckAndRecordSMSDailyCap(ctx, 2)
+	if err != nil || allowed || count != 2 {
+		t.Fatalf("sms cap 3 = (%v, %d, %v), want (false, 2, nil)", allowed, count, err)
 	}
 }
 

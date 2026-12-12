@@ -78,11 +78,48 @@ func (c *Client) SendTextMessageData(ctx context.Context, phoneNumberID, to, tex
 	})
 }
 
+// TemplateParameter is one parameter inside a Meta template component.
+type TemplateParameter struct {
+	Type string `json:"type"`
+	Text string `json:"text,omitempty"`
+}
+
+// TemplateComponent is one component (body, header, button) inside a Meta
+// template message payload.
+type TemplateComponent struct {
+	Type       string              `json:"type"`
+	SubType    string              `json:"sub_type,omitempty"`
+	Index      string              `json:"index,omitempty"`
+	Parameters []TemplateParameter `json:"parameters,omitempty"`
+}
+
+// AuthOTPComponents builds the Meta AUTHENTICATION template components array:
+// body text parameter + copy-code button URL parameter at index "0".
+func AuthOTPComponents(code string) []TemplateComponent {
+	return []TemplateComponent{
+		{
+			Type: "body",
+			Parameters: []TemplateParameter{
+				{Type: "text", Text: code},
+			},
+		},
+		{
+			Type:    "button",
+			SubType: "url",
+			Index:   "0",
+			Parameters: []TemplateParameter{
+				{Type: "text", Text: code},
+			},
+		},
+	}
+}
+
 // templateObject renders whatsapp.service.ts's
-// {template:{name, language:{code}}} block.
+// {template:{name, language:{code}, components?:[...]}} block.
 type templateObject struct {
-	Name     string         `json:"name"`
-	Language languageObject `json:"language"`
+	Name       string              `json:"name"`
+	Language   languageObject      `json:"language"`
+	Components []TemplateComponent `json:"components,omitempty"`
 }
 
 type languageObject struct {
@@ -99,6 +136,12 @@ type templatePayload struct {
 // SendTemplateMessage ports sendTemplateMessage (whatsapp.service.ts:25-41).
 // languageCode "" applies the source's default parameter en_US.
 func (c *Client) SendTemplateMessage(ctx context.Context, phoneNumberID, to, templateName, languageCode string) (map[string]any, error) {
+	return c.SendTemplateMessageWithComponents(ctx, phoneNumberID, to, templateName, languageCode, nil)
+}
+
+// SendTemplateMessageWithComponents sends a Meta template message with optional
+// template components (e.g. AUTHENTICATION body + copy-code button).
+func (c *Client) SendTemplateMessageWithComponents(ctx context.Context, phoneNumberID, to, templateName, languageCode string, components []TemplateComponent) (map[string]any, error) {
 	if languageCode == "" {
 		languageCode = "en_US"
 	}
@@ -107,8 +150,9 @@ func (c *Client) SendTemplateMessage(ctx context.Context, phoneNumberID, to, tem
 		To:               to,
 		Type:             "template",
 		Template: templateObject{
-			Name:     templateName,
-			Language: languageObject{Code: languageCode},
+			Name:       templateName,
+			Language:   languageObject{Code: languageCode},
+			Components: components,
 		},
 	})
 }

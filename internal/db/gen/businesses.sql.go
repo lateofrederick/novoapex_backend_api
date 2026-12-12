@@ -7,10 +7,12 @@ package gen
 
 import (
 	"context"
+
+	"github.com/jackc/pgx/v5/pgtype"
 )
 
 const getBusinessByID = `-- name: GetBusinessByID :one
-SELECT id, name, whatsapp_phone_number_id, created_at, updated_at, currency, assistant_enabled, category, confirmation_delay_hours, location, owner_phone, paystack_recipient_code, payment_callback_url, template_language, new_arrivals_template_name, last_new_arrivals_notified_at FROM businesses WHERE id = $1
+SELECT id, name, whatsapp_phone_number_id, created_at, updated_at, currency, assistant_enabled, category, confirmation_delay_hours, location, owner_phone, paystack_recipient_code, payment_callback_url, template_language, new_arrivals_template_name, last_new_arrivals_notified_at, email, phone_verified_at FROM businesses WHERE id = $1
 `
 
 func (q *Queries) GetBusinessByID(ctx context.Context, id string) (Business, error) {
@@ -33,12 +35,14 @@ func (q *Queries) GetBusinessByID(ctx context.Context, id string) (Business, err
 		&i.TemplateLanguage,
 		&i.NewArrivalsTemplateName,
 		&i.LastNewArrivalsNotifiedAt,
+		&i.Email,
+		&i.PhoneVerifiedAt,
 	)
 	return i, err
 }
 
 const listBusinessesByOwnerPhone = `-- name: ListBusinessesByOwnerPhone :one
-SELECT id, name, whatsapp_phone_number_id, created_at, updated_at, currency, assistant_enabled, category, confirmation_delay_hours, location, owner_phone, paystack_recipient_code, payment_callback_url, template_language, new_arrivals_template_name, last_new_arrivals_notified_at FROM businesses WHERE owner_phone = $1 LIMIT 1
+SELECT id, name, whatsapp_phone_number_id, created_at, updated_at, currency, assistant_enabled, category, confirmation_delay_hours, location, owner_phone, paystack_recipient_code, payment_callback_url, template_language, new_arrivals_template_name, last_new_arrivals_notified_at, email, phone_verified_at FROM businesses WHERE owner_phone = $1 LIMIT 1
 `
 
 func (q *Queries) ListBusinessesByOwnerPhone(ctx context.Context, ownerPhone string) (Business, error) {
@@ -61,6 +65,68 @@ func (q *Queries) ListBusinessesByOwnerPhone(ctx context.Context, ownerPhone str
 		&i.TemplateLanguage,
 		&i.NewArrivalsTemplateName,
 		&i.LastNewArrivalsNotifiedAt,
+		&i.Email,
+		&i.PhoneVerifiedAt,
+	)
+	return i, err
+}
+
+const updateBusiness = `-- name: UpdateBusiness :one
+UPDATE businesses
+SET name = COALESCE($1, name),
+    currency = COALESCE($2, currency),
+    category = CASE WHEN $3::boolean THEN $4 ELSE category END,
+    location = CASE WHEN $5::boolean THEN $6 ELSE location END,
+    email = CASE WHEN $7::boolean THEN $8 ELSE email END,
+    updated_at = CURRENT_TIMESTAMP
+WHERE id = $9
+RETURNING id, name, whatsapp_phone_number_id, created_at, updated_at, currency, assistant_enabled, category, confirmation_delay_hours, location, owner_phone, paystack_recipient_code, payment_callback_url, template_language, new_arrivals_template_name, last_new_arrivals_notified_at, email, phone_verified_at
+`
+
+type UpdateBusinessParams struct {
+	Name        pgtype.Text `json:"name"`
+	Currency    pgtype.Text `json:"currency"`
+	SetCategory bool        `json:"set_category"`
+	Category    pgtype.Text `json:"category"`
+	SetLocation bool        `json:"set_location"`
+	Location    pgtype.Text `json:"location"`
+	SetEmail    bool        `json:"set_email"`
+	Email       pgtype.Text `json:"email"`
+	ID          string      `json:"id"`
+}
+
+func (q *Queries) UpdateBusiness(ctx context.Context, arg UpdateBusinessParams) (Business, error) {
+	row := q.db.QueryRow(ctx, updateBusiness,
+		arg.Name,
+		arg.Currency,
+		arg.SetCategory,
+		arg.Category,
+		arg.SetLocation,
+		arg.Location,
+		arg.SetEmail,
+		arg.Email,
+		arg.ID,
+	)
+	var i Business
+	err := row.Scan(
+		&i.ID,
+		&i.Name,
+		&i.WhatsappPhoneNumberID,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.Currency,
+		&i.AssistantEnabled,
+		&i.Category,
+		&i.ConfirmationDelayHours,
+		&i.Location,
+		&i.OwnerPhone,
+		&i.PaystackRecipientCode,
+		&i.PaymentCallbackUrl,
+		&i.TemplateLanguage,
+		&i.NewArrivalsTemplateName,
+		&i.LastNewArrivalsNotifiedAt,
+		&i.Email,
+		&i.PhoneVerifiedAt,
 	)
 	return i, err
 }

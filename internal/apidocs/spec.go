@@ -199,11 +199,11 @@ func operations(opts Options) []operation {
 
 		// auth
 		{method: "post", path: "/auth/request-otp", tag: "auth", public: true, summary: "Send a one-time login code",
-			description: "Delivers a 6-digit code (valid 5 minutes) to the vendor phone through WhatsApp. Caller-chosen email login is rejected. Limited to 5 requests per minute per IP.",
+			description: "Delivers a 6-digit code (valid 5 minutes) to a Ghana E.164 mobile number via WhatsApp authentication template or SMS fallback. Enforces 30s cooldown, 5/hour, 10/day per phone, and 5/min per IP.",
 			body:        jsonBody("RequestOtpDto"),
-			responses:   responses("200", respJSON("OTP sent", "MessageResponse"), "400", errValidation, "429", errThrottled)},
+			responses:   responses("200", respJSON("OTP sent", "RequestOtpResponse"), "400", errValidation, "429", errThrottled, "502", respJSON("Provider delivery failed", "ErrorEnvelope"))},
 		{method: "post", path: "/auth/verify-otp", tag: "auth", public: true, summary: "Exchange a code for a session token",
-			description: "Codes are burned after use or after 5 wrong attempts. Tokens last 7 days. Limited to 5 requests per minute per IP.",
+			description: "Codes are HMAC-hashed, single-use, burned after 5 wrong attempts, and locked out for 1 hour after 10 wrong attempts across resends. Tokens last 7 days.",
 			body:        jsonBody("VerifyOtpDto"),
 			responses:   responses("200", respJSON("Session issued", "VerifyOtpResponse"), "400", errValidation, "401", respJSON("Invalid or expired OTP", "ErrorEnvelope"), "429", errThrottled)},
 		{method: "get", path: "/auth/me", tag: "auth", summary: "The authenticated vendor's business",
@@ -211,9 +211,12 @@ func operations(opts Options) []operation {
 
 		// businesses
 		{method: "post", path: "/businesses", tag: "businesses", summary: "Create the vendor's business",
-			description: "One business per owner phone. The existing session token gains access to business routes immediately.",
+			description: "One business per owner phone. Accepts optional email and records phoneVerifiedAt. The existing session token gains access to business routes immediately.",
 			body:        jsonBody("CreateBusinessDto"),
 			responses:   responses("201", respJSON("Business created", "Business"), "400", errValidation, "401", errAuth, "409", respJSON("Business already exists for this phone number", "ErrorEnvelope"))},
+		{method: "patch", path: "/businesses", tag: "businesses", summary: "Update the vendor's business profile",
+			body:      jsonBody("UpdateBusinessDto"),
+			responses: vendor("200", "Updated business", "Business", "400", errValidation, "404", errNotFound)},
 
 		// devices
 		{method: "post", path: "/devices/push-token", tag: "devices", summary: "Register an Expo push notification token",

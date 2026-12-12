@@ -16,7 +16,7 @@ import (
 var s4pBusinessKeys = []string{
 	"id", "name", "whatsappPhoneNumberId", "createdAt", "updatedAt", "currency",
 	"assistantEnabled", "category", "confirmationDelayHours", "location",
-	"ownerPhone", "paystackRecipientCode", "paymentCallbackUrl", "templateLanguage",
+	"ownerPhone", "email", "phoneVerifiedAt", "paystackRecipientCode", "paymentCallbackUrl", "templateLanguage",
 	"newArrivalsTemplateName", "lastNewArrivalsNotifiedAt",
 }
 
@@ -138,5 +138,54 @@ func TestS4pBusinessesCreateConflictAndZod(t *testing.T) {
 	}
 	if wins != 1 || conflicts != 1 {
 		t.Fatalf("race outcome wins=%d conflicts=%d (%v)", wins, conflicts, codes)
+	}
+}
+
+func TestS4pBusinessEmailPhoneVerifiedAndPatch(t *testing.T) {
+	e := s4p_start(t)
+	h := s4p_businessesHandler(e)
+
+	// Create with optional email omitted -> email is null, phoneVerifiedAt is set.
+	claims := auth.Claims{Phone: "+233241234501"}
+	rec := s4p_json(t, h, http.MethodPost, "/businesses", &claims, map[string]any{
+		"name":                  "Blank Email Shop",
+		"whatsappPhoneNumberId": "100000000010",
+		"email":                 "",
+	})
+	s4p_status(t, rec, http.StatusCreated)
+	got := s4p_decode(t, rec)
+	if got["email"] != nil {
+		t.Fatalf("blank email should store null, got %v", got["email"])
+	}
+	if got["phoneVerifiedAt"] == nil || got["phoneVerifiedAt"] == "" {
+		t.Fatalf("phoneVerifiedAt must be recorded on create, got %v", got["phoneVerifiedAt"])
+	}
+
+	// PATCH /businesses sets email.
+	claims.BusinessID = s4p_str(got, "id")
+	rec = s4p_json(t, h, http.MethodPatch, "/businesses", &claims, map[string]any{
+		"email": "merchant@example.com",
+		"name":  "Updated Shop",
+	})
+	s4p_status(t, rec, http.StatusOK)
+	patched := s4p_decode(t, rec)
+	if s4p_str(patched, "email") != "merchant@example.com" || s4p_str(patched, "name") != "Updated Shop" {
+		t.Fatalf("patched business mismatch: %v", patched)
+	}
+
+	// PATCH /businesses with invalid email returns 400.
+	rec = s4p_json(t, h, http.MethodPatch, "/businesses", &claims, map[string]any{
+		"email": "not-an-email",
+	})
+	s4p_status(t, rec, http.StatusBadRequest)
+
+	// PATCH /businesses with blank email clears it back to null.
+	rec = s4p_json(t, h, http.MethodPatch, "/businesses", &claims, map[string]any{
+		"email": "",
+	})
+	s4p_status(t, rec, http.StatusOK)
+	cleared := s4p_decode(t, rec)
+	if cleared["email"] != nil {
+		t.Fatalf("cleared email should be null, got %v", cleared["email"])
 	}
 }

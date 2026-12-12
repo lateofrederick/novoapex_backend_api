@@ -16,6 +16,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/novoapex/novoapex-backend-api/internal/auth"
 	"github.com/novoapex/novoapex-backend-api/internal/events"
 	"github.com/novoapex/novoapex-backend-api/internal/httpx"
 	"github.com/novoapex/novoapex-backend-api/internal/queue"
@@ -85,8 +86,22 @@ type ww_change struct {
 	Value ww_value `json:"value"`
 }
 
+type ww_statusError struct {
+	Code    int    `json:"code"`
+	Title   string `json:"title"`
+	Message string `json:"message"`
+}
+
+type ww_status struct {
+	ID          string           `json:"id"`
+	Status      string           `json:"status"`
+	RecipientID string           `json:"recipient_id"`
+	Errors      []ww_statusError `json:"errors"`
+}
+
 type ww_value struct {
 	Messages []json.RawMessage `json:"messages"`
+	Statuses []ww_status       `json:"statuses"`
 	Metadata struct {
 		PhoneNumberID string `json:"phone_number_id"`
 	} `json:"metadata"`
@@ -145,6 +160,24 @@ func ww_handle(d WebhookDeps) http.HandlerFunc {
 			for _, change := range entry.Changes {
 				value := change.Value
 				recipientPhone := value.Metadata.PhoneNumberID
+
+				for _, st := range value.Statuses {
+					if st.Status == "failed" {
+						errCode := 0
+						errTitle := ""
+						if len(st.Errors) > 0 {
+							errCode = st.Errors[0].Code
+							errTitle = st.Errors[0].Title
+						}
+						slog.WarnContext(ctx, "WhatsApp message delivery failed",
+							"event", "whatsapp_delivery_failed",
+							"messageId", st.ID,
+							"recipient", auth.MaskPhone(st.RecipientID),
+							"phoneNumberId", recipientPhone,
+							"errorCode", errCode,
+							"errorTitle", errTitle)
+					}
+				}
 
 				for _, rawMsg := range value.Messages {
 					var message map[string]any

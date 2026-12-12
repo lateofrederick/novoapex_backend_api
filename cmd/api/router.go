@@ -18,6 +18,7 @@ import (
 	"github.com/novoapex/novoapex-backend-api/internal/handlers"
 	"github.com/novoapex/novoapex-backend-api/internal/httpx"
 	"github.com/novoapex/novoapex-backend-api/internal/integrations/paystack"
+	"github.com/novoapex/novoapex-backend-api/internal/integrations/sms"
 	"github.com/novoapex/novoapex-backend-api/internal/integrations/smtp"
 	"github.com/novoapex/novoapex-backend-api/internal/integrations/whatsapp"
 	"github.com/novoapex/novoapex-backend-api/internal/queue"
@@ -107,14 +108,33 @@ func buildRouter(d routerDeps) (*httpx.Kernel, func() error, error) {
 			}
 			return r.URL.Path == "/auth/request-otp" || r.URL.Path == "/auth/verify-otp"
 		}))
+		otpSecret := cfg.OTPHMACSecret
+		if otpSecret == "" {
+			otpSecret = cfg.JWTSecret
+		}
+		var smsSender handlers.SMSSender
+		if c := sms.New(sms.Config{
+			Provider: cfg.SMSProvider,
+			SenderID: cfg.SMSSenderID,
+			APIKey:   cfg.SMSAPIKey,
+			BaseURL:  cfg.SMSBaseURL,
+		}); c != nil {
+			smsSender = c
+		}
 		handlers.MountAuth(a, handlers.AuthDeps{
-			Redis:          auth.NewGoRedisAdapter(d.rdb),
-			RateLimitRedis: d.rdb,
-			Pool:           d.pool,
-			Secret:         cfg.JWTSecret,
-			Mailer:         otpMailer{cfg: smtp.Config{Host: cfg.SMTPHost, Port: cfg.SMTPPort, User: cfg.SMTPUser, Pass: cfg.SMTPPass}},
-			WhatsApp:       waSender{c: d.wa},
-			WhatsAppID:     cfg.WhatsAppPhoneNumberID,
+			Redis:                auth.NewGoRedisAdapterWithSecret(d.rdb, otpSecret),
+			RateLimitRedis:       d.rdb,
+			Pool:                 d.pool,
+			Secret:               cfg.JWTSecret,
+			Mailer:               otpMailer{cfg: smtp.Config{Host: cfg.SMTPHost, Port: cfg.SMTPPort, User: cfg.SMTPUser, Pass: cfg.SMTPPass}},
+			WhatsApp:             waSender{c: d.wa},
+			WhatsAppID:           cfg.WhatsAppOTPPhoneNumberID,
+			WhatsAppTemplateName: cfg.WhatsAppOTPTemplateName,
+			WhatsAppTemplateLang: cfg.WhatsAppOTPTemplateLang,
+			SMS:                  smsSender,
+			SMSDailyCap:          cfg.SMSDailyCap,
+			SMSDailyCapDisabled:  cfg.SMSDailyCap == 0,
+			AllowLegacyEmailOTP:  cfg.AllowLegacyEmailOTP,
 		})
 	})
 
@@ -180,6 +200,7 @@ func (m otpMailer) SendOtpEmail(to, code string) error {
 
 type waSender struct{ c *whatsapp.Client }
 
-func (w waSender) SendTextMessage(phoneNumberID, to, text string) error {
-	return w.c.SendTextMessage(context.Background(), phoneNumberID, to, text)
+func (w waSender) SendAuthOTP(ctx context.Context, phoneNumberID, to, templateName, langCode, code string) error {
+	_, err := w.c.SendTemplateMessageWithComponents(ctx, phoneNumberID, to, templateName, langCode, whatsapp.AuthOTPComponents(code))
+	return err
 }

@@ -32,7 +32,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
 	"syscall"
@@ -183,15 +182,15 @@ func (r *runner) scenario() {
 	r.section("Vendor onboarding")
 	code, body = r.do("POST", "/auth/request-otp", map[string]any{"phone": ownerPhone, "deliveryMethod": "pigeon"}, "")
 	r.check("request-otp validates the delivery method (400)", code == 400 && strings.Contains(body, "Validation failed"), body)
-	code, body = r.do("POST", "/auth/request-otp", map[string]any{"phone": ownerPhone, "deliveryMethod": "whatsapp"}, "")
+	code, body = r.do("POST", "/auth/request-otp", map[string]any{"phone": ownerPhone, "channel": "whatsapp", "deliveryMethod": "whatsapp"}, "")
 	r.check("request-otp over WhatsApp", code == 200, body)
 	otp := ""
 	for _, m := range r.mock.messagesTo(ownerPhone) {
-		if match := regexp.MustCompile(`\*(\d{6})\*`).FindStringSubmatch(m.Text); match != nil {
-			otp = match[1]
+		if m.Type == "template" && m.Template == "intellnovo_verification_code" && len(m.TemplateCode) == 6 {
+			otp = m.TemplateCode
 		}
 	}
-	r.check("OTP delivered through Meta with the platform phone number id", otp != "")
+	r.check("OTP delivered through Meta authentication template with the platform phone number id", otp != "")
 	code, body = r.do("POST", "/auth/verify-otp", map[string]any{"phone": ownerPhone, "code": otp}, "")
 	var verify struct {
 		Token     string `json:"token"`

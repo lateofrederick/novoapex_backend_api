@@ -77,3 +77,40 @@ func TestS3_New_DefaultBaseURLEnvOverride(t *testing.T) {
 		t.Fatalf("env override base = %q", c.BaseURL)
 	}
 }
+
+func TestSendAuthOTPTemplateComponents(t *testing.T) {
+	var got map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&got)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"messaging_product":"whatsapp","messages":[{"id":"wamid.otp.1"}]}`))
+	}))
+	defer srv.Close()
+
+	c := &whatsapp.Client{BaseURL: srv.URL, Version: "v25.0", Token: "tok"}
+	_, err := c.SendTemplateMessageWithComponents(
+		t.Context(),
+		"platform-phone-id",
+		"+233241234567",
+		"intellnovo_verification_code",
+		"en",
+		whatsapp.AuthOTPComponents("654321"),
+	)
+	if err != nil {
+		t.Fatalf("SendTemplateMessageWithComponents: %v", err)
+	}
+	if got["type"] != "template" || got["to"] != "+233241234567" {
+		t.Fatalf("top-level payload = %v", got)
+	}
+	tpl, _ := got["template"].(map[string]any)
+	lang, _ := tpl["language"].(map[string]any)
+	comps, _ := tpl["components"].([]any)
+	if tpl["name"] != "intellnovo_verification_code" || lang["code"] != "en" || len(comps) != 2 {
+		t.Fatalf("template payload = %v", tpl)
+	}
+	bodyComp, _ := comps[0].(map[string]any)
+	btnComp, _ := comps[1].(map[string]any)
+	if bodyComp["type"] != "body" || btnComp["type"] != "button" || btnComp["sub_type"] != "url" || btnComp["index"] != "0" {
+		t.Fatalf("unexpected components = %v", comps)
+	}
+}

@@ -36,11 +36,23 @@ type Config struct {
 
 	LogLevel string
 
-	WhatsAppVerifyToken   string
-	WhatsAppAPIVersion    string
-	WhatsAppPhoneNumberID string
-	WhatsAppAccessToken   string
-	WhatsAppAppSecret     string
+	WhatsAppVerifyToken      string
+	WhatsAppAPIVersion       string
+	WhatsAppPhoneNumberID    string
+	WhatsAppAccessToken      string
+	WhatsAppAppSecret        string
+	WhatsAppOTPTemplateName  string
+	WhatsAppOTPTemplateLang  string
+	WhatsAppOTPPhoneNumberID string
+
+	SMSProvider string
+	SMSSenderID string
+	SMSAPIKey   string
+	SMSBaseURL  string
+	SMSDailyCap int
+
+	OTPHMACSecret       string
+	AllowLegacyEmailOTP bool
 
 	GoogleGenerativeAIAPIKey string
 	OpenAIAPIKey             string
@@ -152,6 +164,39 @@ func load(lookup envFunc) (*Config, error) {
 	c.WhatsAppPhoneNumberID = optionalString(lookup, "WHATSAPP_PHONE_NUMBER_ID")
 	c.WhatsAppAccessToken = optionalString(lookup, "WHATSAPP_ACCESS_TOKEN")
 	c.WhatsAppAppSecret = optionalString(lookup, "WHATSAPP_APP_SECRET")
+	c.WhatsAppOTPTemplateName = stringWithDefault(lookup, "WHATSAPP_OTP_TEMPLATE_NAME", "intellnovo_verification_code", fail)
+	if c.WhatsAppOTPTemplateName == "" {
+		c.WhatsAppOTPTemplateName = "intellnovo_verification_code"
+	}
+	c.WhatsAppOTPTemplateLang = stringWithDefault(lookup, "WHATSAPP_OTP_TEMPLATE_LANG", "en_US", fail)
+	if c.WhatsAppOTPTemplateLang == "" {
+		c.WhatsAppOTPTemplateLang = "en_US"
+	}
+	c.WhatsAppOTPPhoneNumberID = optionalString(lookup, "WHATSAPP_OTP_PHONE_NUMBER_ID")
+	if c.WhatsAppOTPPhoneNumberID == "" {
+		c.WhatsAppOTPPhoneNumberID = c.WhatsAppPhoneNumberID
+	}
+
+	c.SMSProvider = stringWithDefault(lookup, "SMS_PROVIDER", "arkesel", fail)
+	if c.SMSProvider == "" {
+		c.SMSProvider = "arkesel"
+	}
+	c.SMSSenderID = stringWithDefault(lookup, "SMS_SENDER_ID", "Intellnovo", fail)
+	if c.SMSSenderID == "" {
+		c.SMSSenderID = "Intellnovo"
+	}
+	c.SMSAPIKey = optionalString(lookup, "SMS_API_KEY")
+	c.SMSBaseURL = optionalString(lookup, "SMS_BASE_URL")
+	c.SMSDailyCap = intFrom(lookup, "SMS_DAILY_CAP", 500,
+		func(v float64) string {
+			if v < 0 || v != math.Trunc(v) {
+				return "must be a nonnegative integer"
+			}
+			return ""
+		}, fail)
+
+	c.OTPHMACSecret = optionalString(lookup, "OTP_HMAC_SECRET")
+	c.AllowLegacyEmailOTP = boolVar(lookup, "ALLOW_LEGACY_EMAIL_OTP", false, fail)
 
 	c.GoogleGenerativeAIAPIKey = optionalString(lookup, "GOOGLE_GENERATIVE_AI_API_KEY")
 	c.OpenAIAPIKey = optionalString(lookup, "OPENAI_API_KEY")

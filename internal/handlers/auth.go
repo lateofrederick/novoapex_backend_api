@@ -17,12 +17,14 @@ package handlers
 // {message,error,statusCode}. Validation failures use the pinned Stage 2
 // nestjs-zod pipe body via httpx.WriteZodValidationError.
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -50,21 +52,30 @@ const (
 	authThrottleVerifyOTP  = "AuthController-verifyOtp-default"
 	authThrottleMe         = "AuthController-getMe-default"
 
-	// authWhatsAppTemplate is the EXACT WhatsApp body from
-	// auth.service.ts:37 (asterisks intact — WhatsApp emphasis markers).
-	authWhatsAppTemplate = "Your NovoApex login code is: *%s*. It will expire in 5 minutes."
+	// authSMSTemplate puts the code first and omits links so iOS/Android
+	// offer OTP autofill automatically.
+	authSMSTemplate = "%s is your Intellnovo verification code. It expires in 5 minutes. Never share this code."
 
-	authMsgOTPSent = "OTP sent successfully"
+	authMsgOTPSent        = "OTP sent"
+	authDefaultWATemplate = "intellnovo_verification_code"
+	authDefaultWALang     = "en_US"
+	authDefaultSMSCap     = 500
 )
 
-// Mailer sends the OTP email (libs/common EmailService.sendOtpEmail).
+// Mailer sends the legacy OTP email (libs/common EmailService.sendOtpEmail).
 type Mailer interface {
 	SendOtpEmail(to, code string) error
 }
 
-// WhatsAppSender ports WhatsAppService.sendTextMessage.
+// WhatsAppSender sends an approved Meta AUTHENTICATION template containing the
+// verification code (body + copy-code button) from the platform's own number.
 type WhatsAppSender interface {
-	SendTextMessage(phoneNumberID, to, text string) error
+	SendAuthOTP(ctx context.Context, phoneNumberID, to, templateName, langCode, code string) error
+}
+
+// SMSSender sends a transactional SMS fallback through a Ghana SMS aggregator.
+type SMSSender interface {
+	SendSMS(ctx context.Context, to, message string) error
 }
 
 // AuthDeps carries everything MountAuth needs.
@@ -73,9 +84,21 @@ type AuthDeps struct {
 	Pool   *pgxpool.Pool
 	Secret string // JWT_SECRET
 
-	Mailer         Mailer
-	WhatsApp       WhatsAppSender
-	WhatsAppID     string        // WHATSAPP_PHONE_NUMBER_ID
+	Mailer               Mailer
+	WhatsApp             WhatsAppSender
+	WhatsAppID           string // WHATSAPP_OTP_PHONE_NUMBER_ID (platform number)
+	WhatsAppTemplateName string // WHATSAPP_OTP_TEMPLATE_NAME
+	WhatsAppTemplateLang string // WHATSAPP_OTP_TEMPLATE_LANG
+
+	SMS         SMSSender
+	SMSDailyCap int // SMS_DAILY_CAP; <= 0 defaults to authDefaultSMSCap unless SMSDailyCapDisabled
+	// SMSDailyCapDisabled explicitly disables SMS when SMS_DAILY_CAP=0.
+	SMSDailyCapDisabled bool
+
+	// AllowLegacyEmailOTP temporarily allows deliveryMethod="email" during the
+	// mobile rollout window until old app builds are retired.
+	AllowLegacyEmailOTP bool
+
 	RateLimitRedis *redis.Client // shared budgets across API replicas
 }
 
@@ -102,7 +125,29 @@ type authService struct {
 
 // ---- POST /auth/request-otp ------------------------------------------------
 
+type requestOTPResponse struct {
+	Message     string `json:"message"`
+	Channel     string `json:"channel"`
+	ExpiresIn   int    `json:"expiresIn"`
+	ResendAfter int    `json:"resendAfter"`
+}
+
 func authRequestOTP(deps AuthDeps, svc *authService) http.HandlerFunc {
+	templateName := deps.WhatsAppTemplateName
+	if templateName == "" {
+		templateName = authDefaultWATemplate
+	}
+	templateLang := deps.WhatsAppTemplateLang
+	if templateLang == "" {
+		templateLang = authDefaultWALang
+	}
+	smsCap := deps.SMSDailyCap
+	if deps.SMSDailyCapDisabled {
+		smsCap = 0
+	} else if smsCap <= 0 {
+		smsCap = authDefaultSMSCap
+	}
+
 	return func(w http.ResponseWriter, r *http.Request) {
 		raw, ok := auth_decodeJSONBody(w, r)
 		if !ok {
@@ -115,36 +160,102 @@ func authRequestOTP(deps AuthDeps, svc *authService) http.HandlerFunc {
 			return
 		}
 
-		// Phone login requires proof of control of the phone. No verified email
-		// binding exists, so a caller-chosen email must never receive its code.
-		if dto.DeliveryMethod == "email" {
+		// Legacy email path is only permitted when explicitly enabled during the
+		// mobile app transition window.
+		if dto.Channel == "email" && !deps.AllowLegacyEmailOTP {
 			httpx.WriteError(w, r, httpx.NewHTTPException(http.StatusBadRequest,
-				"Email login is unavailable. Request the code through WhatsApp."))
+				"Email login is unavailable. Request the code through WhatsApp or SMS."))
 			return
 		}
 
-		// Generate first, then deliver to the phone being authenticated.
+		// Per-phone send limits (30s cooldown, 5/hour, 10/day) enforced in Redis.
+		if limiter, ok := svc.redis.(auth.OTPSendLimiter); ok {
+			retryAfter, err := limiter.CheckAndRecordSend(r.Context(), dto.Phone)
+			if err != nil {
+				httpx.WriteError(w, r, err)
+				return
+			}
+			if retryAfter > 0 {
+				w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
+				_ = httpx.WriteJSON(w, http.StatusTooManyRequests, map[string]any{
+					"message":    "Please wait before requesting another verification code.",
+					"retryAfter": retryAfter,
+				})
+				return
+			}
+
+			// Global daily SMS spend/volume cap: auto-disable SMS when hit.
+			if dto.Channel == "sms" {
+				allowed, count, err := limiter.CheckAndRecordSMSDailyCap(r.Context(), smsCap)
+				if err != nil {
+					httpx.WriteError(w, r, err)
+					return
+				}
+				if !allowed {
+					slog.ErrorContext(r.Context(), "SMS daily cap reached; SMS OTP automatically disabled",
+						"event", "sms_daily_cap_exceeded",
+						"count", count,
+						"dailyCap", smsCap,
+						"maskedPhone", auth.MaskPhone(dto.Phone))
+					_ = svc.redis.Del(r.Context(), auth.OTPCooldownKey(dto.Phone))
+					_ = httpx.WriteJSON(w, http.StatusBadGateway, map[string]any{
+						"message": "SMS delivery is temporarily unavailable. Please try WhatsApp.",
+						"code":    "DELIVERY_FAILED",
+					})
+					return
+				}
+			}
+		}
+
+		// Generate and store HMAC-hashed code first, then deliver.
 		code, err := auth.Generate(r.Context(), svc.redis, dto.Phone)
 		if err != nil {
 			httpx.WriteError(w, r, err)
 			return
 		}
 
-		if deps.WhatsApp == nil {
-			err = errors.New("WhatsApp OTP delivery is not configured")
-		} else {
-			err = deps.WhatsApp.SendTextMessage(deps.WhatsAppID, dto.Phone,
-				fmt.Sprintf(authWhatsAppTemplate, code))
+		switch dto.Channel {
+		case "whatsapp":
+			if deps.WhatsApp == nil {
+				err = errors.New("WhatsApp OTP delivery is not configured")
+			} else {
+				err = deps.WhatsApp.SendAuthOTP(r.Context(), deps.WhatsAppID, dto.Phone, templateName, templateLang, code)
+			}
+		case "sms":
+			if deps.SMS == nil {
+				err = errors.New("SMS OTP delivery is not configured")
+			} else {
+				err = deps.SMS.SendSMS(r.Context(), dto.Phone, fmt.Sprintf(authSMSTemplate, code))
+			}
+		case "email":
+			if deps.Mailer == nil {
+				err = errors.New("Email OTP delivery is not configured")
+			} else {
+				err = deps.Mailer.SendOtpEmail(dto.Email, code)
+			}
 		}
 		if err != nil {
-			// auth.service.ts:41-44 throws a plain Error — AllExceptionsFilter
-			// renders any non-HttpException as a bare 500 Internal server error.
-			slog.Error(fmt.Sprintf("Failed to send OTP to %s via %s", dto.Phone, dto.DeliveryMethod))
-			httpx.WriteError(w, r, err)
+			// Release only the 30s cooldown so the merchant can immediately
+			// switch to the fallback channel; hourly/daily send caps stay intact.
+			_ = svc.redis.Del(r.Context(), auth.OTPCooldownKey(dto.Phone))
+			slog.ErrorContext(r.Context(), "Failed to deliver OTP",
+				"event", "otp_delivery_failed",
+				"maskedPhone", auth.MaskPhone(dto.Phone),
+				"channel", dto.Channel,
+				"error", err.Error())
+			_ = httpx.WriteJSON(w, http.StatusBadGateway, map[string]any{
+				"message": "Failed to deliver verification code. Please try another channel.",
+				"code":    "DELIVERY_FAILED",
+			})
 			return
 		}
 
-		_ = httpx.WriteJSON(w, http.StatusOK, map[string]string{"message": authMsgOTPSent})
+		_ = httpx.WriteJSON(w, http.StatusOK, requestOTPResponse{
+			Message:     authMsgOTPSent,
+			Channel:     dto.Channel,
+			ExpiresIn:   int(auth.OTPTTL.Seconds()),
+			ResendAfter: int(auth.OTPResendCooldown.Seconds()),
+		})
 	}
 }
 
@@ -165,14 +276,19 @@ func authVerifyOTP(svc *authService) http.HandlerFunc {
 
 		valid, err := auth.Verify(r.Context(), svc.redis, dto.Phone, dto.Code)
 		if err != nil {
+			var lockErr *auth.ErrOTPLockedOut
+			if errors.As(err, &lockErr) {
+				w.Header().Set("Retry-After", strconv.Itoa(lockErr.RetryAfter))
+				_ = httpx.WriteJSON(w, http.StatusTooManyRequests, map[string]any{
+					"message":    "Too many incorrect codes. Please try again later.",
+					"retryAfter": lockErr.RetryAfter,
+				})
+				return
+			}
 			httpx.WriteError(w, r, err)
 			return
 		}
 		if !valid {
-			// auth.service.ts:49-51 throws UnauthorizedException with a string
-			// message; HttpException.createBody renders that as the object
-			// below (key order message,error,statusCode) which
-			// AllExceptionsFilter embeds under `message`.
 			httpx.WriteError(w, r, httpx.NewHTTPException(http.StatusUnauthorized,
 				auth_unauthorizedBody("Invalid or expired OTP")))
 			return
@@ -227,6 +343,8 @@ type authBusinessJSON struct {
 	ID                        string   `json:"id"`
 	Name                      string   `json:"name"`
 	OwnerPhone                string   `json:"ownerPhone"`
+	Email                     *string  `json:"email"`
+	PhoneVerifiedAt           *isoTime `json:"phoneVerifiedAt"`
 	WhatsappPhoneNumberID     string   `json:"whatsappPhoneNumberId"`
 	CreatedAt                 isoTime  `json:"createdAt"`
 	UpdatedAt                 isoTime  `json:"updatedAt"`
@@ -246,6 +364,8 @@ func auth_fillBusiness(dst *authBusinessJSON, b gen.Business) {
 	dst.ID = b.ID
 	dst.Name = b.Name
 	dst.OwnerPhone = b.OwnerPhone
+	dst.Email = ep_text(b.Email)
+	dst.PhoneVerifiedAt = epISOPtr(b.PhoneVerifiedAt)
 	dst.WhatsappPhoneNumberID = b.WhatsappPhoneNumberID
 	dst.CreatedAt = epISO(b.CreatedAt.Time)
 	dst.UpdatedAt = epISO(b.UpdatedAt.Time)
@@ -381,9 +501,9 @@ const authEmailPattern = `/^(?!\.)(?!.*\.\.)([A-Za-z0-9_'+\-\.]*)[A-Za-z0-9_+-]@
 const authMsgEmailRequired = "Email is required when deliveryMethod is email"
 
 type requestOtpDTO struct {
-	Phone          string
-	Email          string
-	DeliveryMethod string // defaulted to "whatsapp"
+	Phone   string
+	Email   string
+	Channel string // "whatsapp" (default), "sms", or legacy "email"
 }
 
 type verifyOtpDTO struct {
@@ -419,8 +539,6 @@ func validateRequestOtp(raw any) (requestOtpDTO, []httpx.FieldIssue) {
 			issues = append(issues, *err)
 			hardFailure = true
 		case !auth_isEmail(s):
-			// zod v4 keeps the raw candidate as the parsed value when only
-			// format checks fail, so the refine sees the truthy original.
 			issues = append(issues, httpx.FieldIssue{
 				Code:    "invalid_format",
 				Path:    "email",
@@ -433,28 +551,38 @@ func validateRequestOtp(raw any) (requestOtpDTO, []httpx.FieldIssue) {
 	}
 	dto.Email = emailStr
 
-	method := "whatsapp" // Phone possession is the default login proof.
-	if m, present := (*obj)["deliveryMethod"]; present && m != nil {
+	// When channel is present, ignore deliveryMethod.
+	channel := "whatsapp"
+	if ch, present := (*obj)["channel"]; present && ch != nil {
+		s, ok := ch.(string)
+		if !ok || (s != "whatsapp" && s != "sms") {
+			issues = append(issues, httpx.FieldIssue{
+				Code:    "invalid_value",
+				Path:    "channel",
+				Message: `Invalid option: expected one of "whatsapp"|"sms"`,
+			})
+			channel = ""
+			hardFailure = true
+		} else {
+			channel = s
+		}
+	} else if m, present := (*obj)["deliveryMethod"]; present && m != nil {
 		s, ok := m.(string)
-		if !ok || (s != "email" && s != "whatsapp") {
+		if !ok || (s != "email" && s != "whatsapp" && s != "sms") {
 			issues = append(issues, httpx.FieldIssue{
 				Code:    "invalid_value",
 				Path:    "deliveryMethod",
-				Message: `Invalid option: expected one of "email"|"whatsapp"`,
+				Message: `Invalid option: expected one of "whatsapp"|"sms"|"email"`,
 			})
-			method = "" // refine sees undefined -> not 'email' -> passes
+			channel = ""
 			hardFailure = true
 		} else {
-			method = s
+			channel = s
 		}
 	}
-	dto.DeliveryMethod = method
+	dto.Channel = channel
 
-	// .refine(data => !(data.deliveryMethod === 'email' && !data.email), ...)
-	// Pinned behaviour: soft failures (too_small/too_big/invalid_format) leave
-	// the best-effort parse in place and the refine still runs; hard failures
-	// (invalid_type / invalid_value anywhere) suppress it entirely.
-	if !hardFailure && method == "email" && (!emailSet || emailStr == "") {
+	if !hardFailure && channel == "email" && (!emailSet || emailStr == "") {
 		issues = append(issues, httpx.FieldIssue{
 			Code:    "custom",
 			Path:    "email",
@@ -534,15 +662,16 @@ func auth_checkPhone(v any) (string, *httpx.FieldIssue) {
 	if err != nil {
 		return "", err
 	}
-	if len(s) < 10 {
+	normalized, normErr := auth.NormalizeGhanaMobile(s)
+	if normErr != nil {
 		issue := httpx.FieldIssue{
-			Code:    "too_small",
+			Code:    "invalid_format",
 			Path:    "phone",
-			Message: "Too small: expected string to have >=10 characters",
+			Message: "Phone must be a valid E.164 Ghana mobile number (e.g. +233241234567)",
 		}
 		return s, &issue
 	}
-	return s, nil
+	return normalized, nil
 }
 
 // auth_stringField renders z.string()'s invalid_type issue for non-strings.

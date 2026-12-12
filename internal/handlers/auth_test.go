@@ -55,13 +55,13 @@ func (f *s3FakeKV) VerifyOTP(_ context.Context, phone, code string) (bool, error
 	if attempts == 1 {
 		f.expires[attemptsKey] = time.Now().Add(auth.OTPTTL)
 	}
-	if attempts > auth.MaxAttempts || stored == code {
-
+	matched := auth.ConstantTimeDigestEqual(stored, auth.HashCode("", phone, code))
+	if attempts > auth.MaxAttempts || matched {
 		delete(f.strings, codeKey)
 		delete(f.strings, attemptsKey)
 		delete(f.expires, codeKey)
 		delete(f.expires, attemptsKey)
-		return attempts <= auth.MaxAttempts && stored == code, nil
+		return attempts <= auth.MaxAttempts && matched, nil
 	}
 	return false, nil
 }
@@ -122,10 +122,16 @@ type s3MailerFunc func(to, code string) error
 
 func (f s3MailerFunc) SendOtpEmail(to, code string) error { return f(to, code) }
 
-type s3WAFunc func(phoneNumberID, to, text string) error
+type s3WAFunc func(phoneNumberID, to, templateName, langCode, code string) error
 
-func (f s3WAFunc) SendTextMessage(phoneNumberID, to, text string) error {
-	return f(phoneNumberID, to, text)
+func (f s3WAFunc) SendAuthOTP(_ context.Context, phoneNumberID, to, templateName, langCode, code string) error {
+	return f(phoneNumberID, to, templateName, langCode, code)
+}
+
+type s3SMSFunc func(to, message string) error
+
+func (f s3SMSFunc) SendSMS(_ context.Context, to, message string) error {
+	return f(to, message)
 }
 
 // ---------------------------------------------------------------------------
@@ -194,7 +200,7 @@ func s3_deps(kv *s3FakeKV, pool *pgxpool.Pool, mailer Mailer, wa WhatsAppSender)
 
 func TestS3_RequestOTP_RejectsUnverifiedEmailBeforeGeneratingCode(t *testing.T) {
 	kv := newS3FakeKV()
-	deps := s3_deps(kv, nil, s3MailerFunc(func(string, string) error { t.Fatal("unverified email must not receive a login code"); return nil }), s3WAFunc(func(string, string, string) error { t.Fatal("rejected request must not deliver"); return nil }))
+	deps := s3_deps(kv, nil, s3MailerFunc(func(string, string) error { t.Fatal("unverified email must not receive a login code"); return nil }), s3WAFunc(func(string, string, string, string, string) error { t.Fatal("rejected request must not deliver"); return nil }))
 	rec := s3_request(s3_mount(t, deps), http.MethodPost, "/auth/request-otp", map[string]any{"phone": "+233200000201", "deliveryMethod": "email", "email": "vendor@example.com"}, "", "")
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
@@ -204,35 +210,85 @@ func TestS3_RequestOTP_RejectsUnverifiedEmailBeforeGeneratingCode(t *testing.T) 
 	}
 }
 
-func TestS3_RequestOTP_WhatsappBranchUsesExactTemplate(t *testing.T) {
+func TestS3_RequestOTP_WhatsappBranchUsesAuthTemplate(t *testing.T) {
 	kv := newS3FakeKV()
-	var gotID, gotTo, gotText string
+	var gotID, gotTo, gotTpl, gotLang, gotCode string
 	deps := s3_deps(kv, nil, s3MailerFunc(func(string, string) error {
 		t.Fatal("mailer must not be used for the whatsapp branch")
 		return nil
-	}), s3WAFunc(func(id, to, text string) error {
-		gotID, gotTo, gotText = id, to, text
+	}), s3WAFunc(func(id, to, tpl, lang, code string) error {
+		gotID, gotTo, gotTpl, gotLang, gotCode = id, to, tpl, lang, code
 		return nil
 	}))
+	deps.WhatsAppTemplateName = "intellnovo_verification_code"
+	deps.WhatsAppTemplateLang = "en"
 	h := s3_mount(t, deps)
 
 	const phone = "+233200000202"
 	rec := s3_request(h, http.MethodPost, "/auth/request-otp",
-		map[string]any{"phone": phone, "deliveryMethod": "whatsapp"}, "", "")
+		map[string]any{"phone": phone, "channel": "whatsapp", "deliveryMethod": "email"}, "", "")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
 	}
 
-	code, _ := kv.value(auth.OTPCodeKey(phone))
-	want := fmt.Sprintf("Your NovoApex login code is: *%s*. It will expire in 5 minutes.", code)
-	if gotText != want || gotID != "wni_unit_001" || gotTo != phone {
-		t.Fatalf("wa args=(%q,%q,%q)\nwant text %q", gotID, gotTo, gotText, want)
+	body := s3_decode(t, rec)
+	if body["message"] != "OTP sent" || body["channel"] != "whatsapp" ||
+		body["expiresIn"] != json.Number("300") || body["resendAfter"] != json.Number("30") {
+		t.Fatalf("unexpected 200 body=%v", body)
+	}
+
+	storedDigest, _ := kv.value(auth.OTPCodeKey(phone))
+	if storedDigest == gotCode || !auth.ConstantTimeDigestEqual(storedDigest, auth.HashCode("", phone, gotCode)) {
+		t.Fatalf("stored OTP must be HMAC digest, got %q for code %q", storedDigest, gotCode)
+	}
+	if gotID != "wni_unit_001" || gotTo != phone || gotTpl != "intellnovo_verification_code" || gotLang != "en" || len(gotCode) != 6 {
+		t.Fatalf("wa args=(%q,%q,%q,%q,%q)", gotID, gotTo, gotTpl, gotLang, gotCode)
 	}
 }
 
-func TestS3_RequestOTP_DeliveryFailureIsBare500AndKeepsCode(t *testing.T) {
+func TestS3_RequestOTP_SMSChannelAndDeliveryFailure502(t *testing.T) {
 	kv := newS3FakeKV()
-	deps := s3_deps(kv, nil, s3MailerFunc(nil), s3WAFunc(func(string, string, string) error {
+	var gotTo, gotMsg string
+	deps := s3_deps(kv, nil, s3MailerFunc(nil), s3WAFunc(func(string, string, string, string, string) error {
+		t.Fatal("whatsapp must not be called for sms channel")
+		return nil
+	}))
+	deps.SMS = s3SMSFunc(func(to, msg string) error {
+		gotTo, gotMsg = to, msg
+		return nil
+	})
+	h := s3_mount(t, deps)
+
+	const phone = "+233241234567"
+	rec := s3_request(h, http.MethodPost, "/auth/request-otp",
+		map[string]any{"phone": "+233 24 123 4567", "channel": "sms"}, "", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("sms status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	body := s3_decode(t, rec)
+	if body["channel"] != "sms" || body["expiresIn"] != json.Number("300") || body["resendAfter"] != json.Number("30") {
+		t.Fatalf("unexpected sms body=%v", body)
+	}
+	if gotTo != phone || !strings.HasSuffix(gotMsg, " is your Intellnovo verification code. It expires in 5 minutes. Never share this code.") {
+		t.Fatalf("sms args=(%q, %q)", gotTo, gotMsg)
+	}
+
+	// Provider rejection returns 502 with code=DELIVERY_FAILED.
+	deps.SMS = s3SMSFunc(func(string, string) error { return errors.New("arkesel unavailable") })
+	recFail := s3_request(s3_mount(t, deps), http.MethodPost, "/auth/request-otp",
+		map[string]any{"phone": "+233241234568", "channel": "sms"}, "", "")
+	if recFail.Code != http.StatusBadGateway {
+		t.Fatalf("provider fail status=%d, want 502; body=%s", recFail.Code, recFail.Body.String())
+	}
+	failBody := s3_decode(t, recFail)
+	if failBody["code"] != "DELIVERY_FAILED" {
+		t.Fatalf("fail body=%v, want code=DELIVERY_FAILED", failBody)
+	}
+}
+
+func TestS3_RequestOTP_DeliveryFailureIs502AndKeepsCode(t *testing.T) {
+	kv := newS3FakeKV()
+	deps := s3_deps(kv, nil, s3MailerFunc(nil), s3WAFunc(func(string, string, string, string, string) error {
 		return errors.New("WhatsApp connection refused")
 	}))
 	h := s3_mount(t, deps)
@@ -241,17 +297,97 @@ func TestS3_RequestOTP_DeliveryFailureIsBare500AndKeepsCode(t *testing.T) {
 	rec := s3_request(h, http.MethodPost, "/auth/request-otp",
 		map[string]any{"phone": phone, "deliveryMethod": "whatsapp"}, "", "")
 
-	if rec.Code != http.StatusInternalServerError {
-		t.Fatalf("status=%d, want 500", rec.Code)
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("status=%d, want 502", rec.Code)
 	}
 	body := s3_decode(t, rec)
-	if body["statusCode"] != json.Number("500") || body["message"] != "Internal server error" ||
-		body["path"] != "/auth/request-otp" || body["timestamp"] == "" {
-		t.Fatalf("body=%v", body)
+	if body["code"] != "DELIVERY_FAILED" {
+		t.Fatalf("body=%v, want code=DELIVERY_FAILED", body)
 	}
-	// Flow order: generate THEN deliver — failed delivery leaves the code.
-	if c, ok := kv.value(auth.OTPCodeKey(phone)); !ok || len(c) != 6 {
-		t.Fatalf("code must survive delivery failure, got %q", c)
+	// Flow order: generate THEN deliver — failed delivery leaves the digest.
+	if c, ok := kv.value(auth.OTPCodeKey(phone)); !ok || len(c) != 64 {
+		t.Fatalf("HMAC digest must survive delivery failure, got %q", c)
+	}
+}
+
+type s3LimiterKV struct {
+	*s3FakeKV
+	sendRetryAfter int
+	smsCapAllowed  bool
+	smsCapCount    int64
+	verifyLockErr  *auth.ErrOTPLockedOut
+}
+
+func (l *s3LimiterKV) CheckAndRecordSend(_ context.Context, _ string) (int, error) {
+	return l.sendRetryAfter, nil
+}
+
+func (l *s3LimiterKV) CheckAndRecordSMSDailyCap(_ context.Context, _ int) (bool, int64, error) {
+	return l.smsCapAllowed, l.smsCapCount, nil
+}
+
+func (l *s3LimiterKV) VerifyOTP(ctx context.Context, phone, code string) (bool, error) {
+	if l.verifyLockErr != nil {
+		return false, l.verifyLockErr
+	}
+	return l.s3FakeKV.VerifyOTP(ctx, phone, code)
+}
+
+func TestS3_OTPGuards_CooldownSMSCapLockoutAndLegacyEmail(t *testing.T) {
+	// 1. Per-phone cooldown returns 429 with retryAfter + Retry-After header.
+	lim := &s3LimiterKV{s3FakeKV: newS3FakeKV(), sendRetryAfter: 27, smsCapAllowed: true}
+	deps := AuthDeps{
+		Redis:      lim,
+		Secret:     epTestJWTSecret,
+		WhatsApp:   s3WAFunc(func(string, string, string, string, string) error { t.Fatal("must not send during cooldown"); return nil }),
+		WhatsAppID: "wni_unit_001",
+	}
+	rec := s3_request(s3_mount(t, deps), http.MethodPost, "/auth/request-otp",
+		map[string]any{"phone": "+233241234567", "channel": "whatsapp"}, "", "")
+	if rec.Code != http.StatusTooManyRequests || rec.Header().Get("Retry-After") != "27" {
+		t.Fatalf("cooldown status=%d retry-after=%q body=%s", rec.Code, rec.Header().Get("Retry-After"), rec.Body.String())
+	}
+	if body := s3_decode(t, rec); body["retryAfter"] != json.Number("27") {
+		t.Fatalf("cooldown body=%v", body)
+	}
+
+	// 2. Global SMS daily cap reached returns 502 DELIVERY_FAILED without calling SMS provider.
+	lim.sendRetryAfter = 0
+	lim.smsCapAllowed = false
+	lim.smsCapCount = 500
+	deps.SMS = s3SMSFunc(func(string, string) error { t.Fatal("must not send SMS when daily cap is hit"); return nil })
+	rec = s3_request(s3_mount(t, deps), http.MethodPost, "/auth/request-otp",
+		map[string]any{"phone": "+233241234567", "channel": "sms"}, "", "")
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("sms cap status=%d, want 502; body=%s", rec.Code, rec.Body.String())
+	}
+	if body := s3_decode(t, rec); body["code"] != "DELIVERY_FAILED" {
+		t.Fatalf("sms cap body=%v", body)
+	}
+
+	// 3. Verify lockout returns 429 with retryAfter + Retry-After header.
+	lim.verifyLockErr = &auth.ErrOTPLockedOut{RetryAfter: 3599}
+	rec = s3_request(s3_mount(t, deps), http.MethodPost, "/auth/verify-otp",
+		map[string]any{"phone": "+233241234567", "code": "123456"}, "", "")
+	if rec.Code != http.StatusTooManyRequests || rec.Header().Get("Retry-After") != "3599" {
+		t.Fatalf("lockout status=%d retry-after=%q body=%s", rec.Code, rec.Header().Get("Retry-After"), rec.Body.String())
+	}
+	if body := s3_decode(t, rec); body["retryAfter"] != json.Number("3599") {
+		t.Fatalf("lockout body=%v", body)
+	}
+
+	// 4. Legacy email delivery works only when AllowLegacyEmailOTP is explicitly enabled.
+	lim.verifyLockErr = nil
+	emailSent := false
+	deps.AllowLegacyEmailOTP = true
+	deps.Mailer = s3MailerFunc(func(to, code string) error {
+		emailSent = to == "legacy@example.com" && len(code) == 6
+		return nil
+	})
+	rec = s3_request(s3_mount(t, deps), http.MethodPost, "/auth/request-otp",
+		map[string]any{"phone": "+233241234567", "deliveryMethod": "email", "email": "legacy@example.com"}, "", "")
+	if rec.Code != http.StatusOK || !emailSent {
+		t.Fatalf("legacy email status=%d sent=%v body=%s", rec.Code, emailSent, rec.Body.String())
 	}
 }
 
@@ -273,10 +409,17 @@ func TestS3_RequestOTP_ZodValidationMatrix(t *testing.T) {
 			want: []httpIssue{{"invalid_type", []string{"phone"}, "Invalid input: expected string, received undefined"}},
 		},
 		{
-			name: "short phone + refine fires",
+			name: "short phone fails E.164 Ghana mobile validation",
 			body: map[string]any{"phone": "+233"},
 			want: []httpIssue{
-				{"too_small", []string{"phone"}, "Too small: expected string to have >=10 characters"},
+				{"invalid_format", []string{"phone"}, "Phone must be a valid E.164 Ghana mobile number (e.g. +233241234567)"},
+			},
+		},
+		{
+			name: "non-Ghana phone rejected",
+			body: map[string]any{"phone": "+14155552671"},
+			want: []httpIssue{
+				{"invalid_format", []string{"phone"}, "Phone must be a valid E.164 Ghana mobile number (e.g. +233241234567)"},
 			},
 		},
 		{
@@ -287,7 +430,12 @@ func TestS3_RequestOTP_ZodValidationMatrix(t *testing.T) {
 		{
 			name: "bad enum skips refine",
 			body: map[string]any{"phone": "+233200000000", "deliveryMethod": "fax"},
-			want: []httpIssue{{"invalid_value", []string{"deliveryMethod"}, `Invalid option: expected one of "email"|"whatsapp"`}},
+			want: []httpIssue{{"invalid_value", []string{"deliveryMethod"}, `Invalid option: expected one of "whatsapp"|"sms"|"email"`}},
+		},
+		{
+			name: "bad channel enum",
+			body: map[string]any{"phone": "+233200000000", "channel": "email"},
+			want: []httpIssue{{"invalid_value", []string{"channel"}, `Invalid option: expected one of "whatsapp"|"sms"`}},
 		},
 		{
 			name: "empty email fails format and refine",

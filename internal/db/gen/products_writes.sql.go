@@ -33,9 +33,9 @@ func (q *Queries) AggregateProductImages(ctx context.Context, productID string) 
 
 const createBusiness = `-- name: CreateBusiness :one
 
-INSERT INTO businesses (id, name, whatsapp_phone_number_id, owner_phone, currency, category, location, updated_at)
-VALUES ($1, $2, $3, $4, $5, $6, $7, CURRENT_TIMESTAMP)
-RETURNING id, name, whatsapp_phone_number_id, created_at, updated_at, currency, assistant_enabled, category, confirmation_delay_hours, location, owner_phone, paystack_recipient_code, payment_callback_url, template_language, new_arrivals_template_name, last_new_arrivals_notified_at
+INSERT INTO businesses (id, name, whatsapp_phone_number_id, owner_phone, currency, category, location, email, phone_verified_at, updated_at)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+RETURNING id, name, whatsapp_phone_number_id, created_at, updated_at, currency, assistant_enabled, category, confirmation_delay_hours, location, owner_phone, paystack_recipient_code, payment_callback_url, template_language, new_arrivals_template_name, last_new_arrivals_notified_at, email, phone_verified_at
 `
 
 type CreateBusinessParams struct {
@@ -46,6 +46,7 @@ type CreateBusinessParams struct {
 	Currency              string      `json:"currency"`
 	Category              pgtype.Text `json:"category"`
 	Location              pgtype.Text `json:"location"`
+	Email                 pgtype.Text `json:"email"`
 }
 
 // Stage 4A vendor write models: businesses create + product/image mutations.
@@ -57,6 +58,7 @@ type CreateBusinessParams struct {
 // payloads carry no embedding key, matching the Stage 2 read contract).
 // BusinessesService.create: INSERT with caller-supplied owner_phone;
 // businesses_owner_phone_key is the 409 backstop for the pre-check race.
+// Records phone_verified_at because the caller just proved phone ownership via OTP.
 func (q *Queries) CreateBusiness(ctx context.Context, arg CreateBusinessParams) (Business, error) {
 	row := q.db.QueryRow(ctx, createBusiness,
 		arg.ID,
@@ -66,6 +68,7 @@ func (q *Queries) CreateBusiness(ctx context.Context, arg CreateBusinessParams) 
 		arg.Currency,
 		arg.Category,
 		arg.Location,
+		arg.Email,
 	)
 	var i Business
 	err := row.Scan(
@@ -85,6 +88,8 @@ func (q *Queries) CreateBusiness(ctx context.Context, arg CreateBusinessParams) 
 		&i.TemplateLanguage,
 		&i.NewArrivalsTemplateName,
 		&i.LastNewArrivalsNotifiedAt,
+		&i.Email,
+		&i.PhoneVerifiedAt,
 	)
 	return i, err
 }
