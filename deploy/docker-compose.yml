@@ -22,6 +22,9 @@ services:
     depends_on:
       go-api:
         condition: service_healthy
+    networks:
+      default:
+        ipv4_address: 172.31.254.2
     environment:
       - DOMAIN=${DOMAIN:?Set DOMAIN in .env}
     ports:
@@ -48,6 +51,7 @@ services:
     environment:
       - NODE_ENV=${NODE_ENV:-production}
       - PORT=${PORT:-3100}
+      - TRUSTED_PROXY_CIDRS=${TRUSTED_PROXY_CIDRS:-172.31.254.2/32}
       - DATABASE_URL=postgresql://postgres:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@db:5432/novoapex?schema=public
       - DATABASE_POOL_MAX=${DATABASE_POOL_MAX:-10}
       - DATABASE_POOL_IDLE_TIMEOUT_MS=${DATABASE_POOL_IDLE_TIMEOUT_MS:-30000}
@@ -85,9 +89,8 @@ services:
       - BULL_BOARD_USER=${BULL_BOARD_USER:-}
       - BULL_BOARD_PASSWORD=${BULL_BOARD_PASSWORD:-}
       - ENABLE_SWAGGER=${ENABLE_SWAGGER:-false}
-    ports:
-      - "3100:3100"
-      - "3000:3000"
+    expose:
+      - "3100"
     # caddy waits on service_healthy, which requires a healthcheck here.
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3100/health/live"]
@@ -114,6 +117,8 @@ services:
       - DATABASE_URL=postgresql://postgres:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@db:5432/novoapex?schema=public
       - DATABASE_POOL_MAX=${WORKER_DATABASE_POOL_MAX:-10}
       - WORKER_CONCURRENCY=${WORKER_CONCURRENCY:-10}
+      - MODEL_WORKER_CONCURRENCY=${MODEL_WORKER_CONCURRENCY:-3}
+      - WORKER_METRICS_ADDR=:9091
       - REDIS_HOST=redis
       - REDIS_PORT=6379
       - REDIS_PASSWORD=${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}
@@ -191,3 +196,9 @@ volumes:
   redis_data:
   caddy_data:
   caddy_config:
+
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: 172.31.254.0/24

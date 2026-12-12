@@ -12,7 +12,7 @@ dependency on it.
 | `cmd/migrate` | Applies pending schema migrations (idempotent, safe to run concurrently)                 |
 | `cmd/api`     | HTTP: auth, vendor API, `/webhooks/whatsapp`, `/webhooks/payments/{provider}`, `/messages`, health, metrics, API docs, queue dashboard |
 | `cmd/api -mobile` | Only the vendor mobile API, on `MOBILE_API_PORT` (the standalone `apps/mobile-api` mode) |
-| `cmd/worker`  | asynq consumers + cron sweeps (no HTTP surface)                                          |
+| `cmd/worker`  | asynq consumers + cron sweeps; private Prometheus metrics                                          |
 
 Operational endpoints on `cmd/api`:
 
@@ -96,18 +96,48 @@ cp .env.example .env      # fill in secrets + DOMAIN
 ```
 
 Queue dashboard: `https://$DOMAIN/admin/queues` (basic auth from `BULL_BOARD_*`).
-`WORKER_CONCURRENCY` sets worker parallelism (default 10); keep
-`WORKER_DATABASE_POOL_MAX` at or above it.
+`WORKER_CONCURRENCY` reserves financial/message execution slots (default 10).
+`MODEL_WORKER_CONCURRENCY` separately limits model/media/embedding jobs (default 3).
+Worker metrics listen on `WORKER_METRICS_ADDR` (localhost:9091 by default;
+Compose binds the private network). Tune the pool using acquisition/wait metrics.
+The API is reachable through Caddy; direct host API ports are not published.
 
 ## Development
 
 ```
 go build ./...
 go vet ./...
-go test ./...            # needs Docker (testcontainers)
+go test -race ./...      # needs Docker; missing Docker fails integration checks
 golangci-lint run
 go run ./scripts/e2e     # full-stack journey, see scripts/e2e/README.md
 ```
 
 CI runs build, vet, tests, lint and the end-to-end journey on every push and PR
 (`.github/workflows/ci.yml`).
+
+## Security and delivery contracts
+
+Login OTPs prove phone possession over WhatsApp. Omit deliveryMethod or send
+`whatsapp`; `email` requests are rejected because no verified email binding
+exists. Configure WHATSAPP_APP_SECRET and WHATSAPP_VERIFY_TOKEN; webhook signing
+fails closed. TRUSTED_PROXY_CIDRS must name only your actual reverse proxy.
+
+Signed provider envelopes commit to a PostgreSQL inbox before acknowledgment.
+Order confirmation requires a previously staged, unexpired cart and a separate
+confirmation message. Conversation leases and input versions fence stale model
+responses and human takeovers. Only delivered messages enter model history.
+
+Successful receipts that cannot safely fulfill an order remain in the ledger
+with `reconciliation_required=true`; they are excluded from withdrawable funds.
+Ambiguous payouts return 202 with funds reserved until a signed transfer outcome.
+Ambiguous message sends retain `delivery_unknown`/`sending` state for review;
+they are never automatically resent. No application can make a provider HTTP
+side effect atomic with its local database commit.
+
+Customers support optional seek pagination: start with `/customers?cursor=&limit=20`
+and follow `nextCursor`. This mode returns `data`, `nextCursor`, `hasMore`, and
+avoids OFFSET and total counts. Page-based clients keep their existing envelope.
+Analytics response time now uses observed first delivered free-form replies in
+the last 30 days, rounded to minutes (zero with no observations).
+
+See [audit remediation and rollout](docs/audits/2026-10-31/remediation.md).
