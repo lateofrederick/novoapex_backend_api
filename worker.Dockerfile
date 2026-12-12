@@ -11,7 +11,7 @@
 # "process alive", readiness is handled by compose depends_on + asynq itself.
 
 # Stage 1: Builder
-FROM golang:1.26.10-alpine AS builder
+FROM golang:1.26.12-alpine AS builder
 WORKDIR /src
 
 # Copy module manifests first so Docker caches the dependency download

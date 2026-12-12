@@ -1,6 +1,6 @@
 module github.com/novoapex/novoapex-backend-api
 
-go 1.26.10
+go 1.26.12
 
 require (
 	github.com/getsentry/sentry-go v0.48.0

@@ -429,7 +429,7 @@ func orchLatestMessage(ctx context.Context, pool *pgxpool.Pool, conversationID s
 		`SELECT COALESCE(whatsapp_message_id,''), COALESCE(text_content,''),
 		        raw_payload::text, raw_payload->>'type'
 		 FROM inbound_messages WHERE conversation_id = $1
-		 ORDER BY "timestamp" DESC LIMIT 1`, conversationID).
+		 ORDER BY "timestamp" DESC, created_at DESC, id DESC LIMIT 1`, conversationID).
 		Scan(&m.whatsappID, &m.textContent, &raw, &kind)
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):

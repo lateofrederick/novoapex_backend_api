@@ -277,9 +277,18 @@ func (r *runner) scenario() {
 	r.check("three rapid messages collapse into one LLM run", r.mock.callCount("llm") == llmBefore+1, r.mock.callCount("llm")-llmBefore)
 
 	r.section("Conversation: order confirmation → invoice")
+	stageSentBefore := len(r.mock.messagesTo(customerPhone))
 	r.sendText("wamid.stage", customerPhone, "stage-order 2 shea butter for delivery")
 	r.check("cart staged before a separate confirmation", r.waitFor(25*time.Second, func() bool {
-		return r.scalar(`SELECT count(*) FROM order_intents WHERE customer_id IN (SELECT id FROM customers WHERE business_id=$1 AND phone=$2) AND status='AWAITING_CONFIRMATION'`, businessID, customerPhone) == "1"
+		if r.scalar(`SELECT count(*) FROM order_intents WHERE customer_id IN (SELECT id FROM customers WHERE business_id=$1 AND phone=$2) AND status='AWAITING_CONFIRMATION'`, businessID, customerPhone) != "1" {
+			return false
+		}
+		for _, m := range r.mock.messagesTo(customerPhone)[stageSentBefore:] {
+			if strings.Contains(m.Text, "Shall I place the order?") {
+				return true
+			}
+		}
+		return false
 	}))
 	sentBefore := len(r.mock.messagesTo(customerPhone))
 	r.sendText("wamid.c2", customerPhone, "Yes, confirm 2 please. I'm Ama, deliver to East Legon")
