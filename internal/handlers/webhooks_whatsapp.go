@@ -1,32 +1,4 @@
-// Package handlers — Stage 5 webhook ingest (T5.1–T5.10).
-//
-// webhooks_whatsapp.go ports WhatsAppWebhookController
-// (apps/api/src/webhooks/whatsapp.controller.ts):
-//
-//	GET  /webhooks/whatsapp  hub.mode/hub.verify_token/hub.challenge handshake
-//	POST /webhooks/whatsapp  X-Hub-Signature-256 verified ingest -> queue
-//
-// Source contracts preserved verbatim:
-//   - GET verify answers the RAW challenge string (Nest res.send(string) =>
-//     text/html; charset=utf-8, body exactly the challenge, no JSON quoting);
-//     anything else is ForbiddenException('Verification failed') rendered
-//     through the AllExceptionsFilter envelope.
-//   - WHEN WHATSAPP_APP_SECRET is unset the signature check is SKIPPED with a
-//     warn log ('whatsapp_webhook_signature_skipped') — the config-driven
-//     fail-open behaviour; F.4f decides fail-closed separately, NOT here.
-//   - POST always answers {"status":"ok"} (200) after the walk, even when a
-//     single enqueue fails (logged 'webhook_enqueue_failed', never surfaced).
-//
-// @SkipThrottle() parity: apps/api registers no per-IP throttler on this
-// surface (Meta bursts from few IPs), and the Go kernel mounts none either —
-// there is nothing to skip, so skip semantics hold trivially.
-//
-// Ingest-side idempotency (T5.7): each message inserts its WebhookEvent row
-// (idempotency_key unique) ON CONFLICT DO NOTHING inside one transaction that
-// also scopes the publish attempt: duplicate => no job, still ok; inserted =>
-// commit only when Enqueue succeeds, else roll back so a later redelivery can
-// still produce the job. The downstream processor's own create must use the
-// same conflict-skip semantics because the row pre-exists (Stage 7 note).
+// WhatsApp webhook verification and durable message intake.
 package handlers
 
 import (
@@ -42,11 +14,10 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
-	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/novoapex/novoapex-backend-api/internal/events"
 	"github.com/novoapex/novoapex-backend-api/internal/httpx"
-	"github.com/novoapex/novoapex-backend-api/internal/idempotency"
 	"github.com/novoapex/novoapex-backend-api/internal/queue"
 )
 
@@ -66,7 +37,7 @@ type WebhookDeps struct {
 //	POST     /webhooks/payments/{provider}   (delegates to MountPaymentsIngest)
 func MountWebhooks(r chi.Router, d WebhookDeps) {
 	MountWhatsAppIngest(r, d)
-	MountPaymentsIngest(r, PaymentsIngestDeps{Publisher: d.Publisher, PaystackSecret: d.PaystackSecret})
+	MountPaymentsIngest(r, PaymentsIngestDeps{Pool: d.Pool, Publisher: d.Publisher, PaystackSecret: d.PaystackSecret})
 }
 
 // MountWhatsAppIngest registers GET+POST /webhooks/whatsapp.
@@ -85,7 +56,7 @@ func ww_verify(verifyToken string) http.HandlerFunc {
 		token := q.Get("hub.verify_token")
 		challenge := q.Get("hub.challenge")
 
-		if mode == "subscribe" && token == verifyToken {
+		if verifyToken != "" && mode == "subscribe" && token == verifyToken {
 			slog.Info("Webhook verified successfully")
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			w.WriteHeader(http.StatusOK)
@@ -144,17 +115,13 @@ func ww_handle(d WebhookDeps) http.HandlerFunc {
 			return
 		}
 
-		// Signature gate (whatsapp.controller.ts:84-100).
-		if d.AppSecret != "" {
-			if !ww_verifySignature(rawBody, r.Header.Get("X-Hub-Signature-256"), d.AppSecret) {
-				slog.Warn("Invalid WhatsApp webhook signature — rejecting",
-					"event", "whatsapp_webhook_invalid_signature")
-				httpx.WriteError(w, r, httpx.NewHTTPException(http.StatusForbidden, "Invalid signature"))
-				return
-			}
-		} else {
-			slog.Warn("WHATSAPP_APP_SECRET not set — skipping webhook signature verification. Set it in production.",
-				"event", "whatsapp_webhook_signature_skipped")
+		if d.AppSecret == "" {
+			httpx.WriteError(w, r, httpx.NewHTTPException(http.StatusServiceUnavailable, "Webhook signature secret is not configured"))
+			return
+		}
+		if !ww_verifySignature(rawBody, r.Header.Get("X-Hub-Signature-256"), d.AppSecret) {
+			httpx.WriteError(w, r, httpx.NewHTTPException(http.StatusForbidden, "Invalid signature"))
+			return
 		}
 
 		var body ww_metaEnvelope
@@ -216,7 +183,10 @@ func ww_handle(d WebhookDeps) http.HandlerFunc {
 						ReceivedAt:     time.Now().UTC().Format("2006-01-02T15:04:05.000Z07:00"),
 					}
 
-					ww_ingestMessage(ctx, d, senderPhone, idempotencyKey, job)
+					if err := ww_ingestMessage(ctx, d, senderPhone, idempotencyKey, job); err != nil {
+						httpx.WriteError(w, r, httpx.NewHTTPException(http.StatusServiceUnavailable, "Webhook persistence unavailable"))
+						return
+					}
 				}
 			}
 		}
@@ -226,50 +196,8 @@ func ww_handle(d WebhookDeps) http.HandlerFunc {
 	}
 }
 
-// ww_ingestMessage gates one message through the webhook idempotency service
-// (WebhooksService, internal/idempotency):
-//
-//	already seen -> duplicate delivery: skip publishing, still ok
-//	new          -> claim the key and publish in one transaction; a failed
-//	                publish rolls the claim back and logs
-//	                'webhook_enqueue_failed' (never surfaced to Meta)
-func ww_ingestMessage(ctx context.Context, d WebhookDeps, senderPhone, idempotencyKey string, job ww_jobData) {
-	logFailure := func(err string) {
-		slog.Error("Failed to enqueue webhook job",
-			"event", "webhook_enqueue_failed",
-			"idempotencyKey", idempotencyKey,
-			"senderPhone", senderPhone,
-			"error", err)
-	}
-	logDuplicate := func() {
-		slog.Warn("Duplicate webhook event — skipping",
-			"event", "duplicate_webhook_rejected",
-			"idempotencyKey", idempotencyKey)
-	}
-	if d.Pool == nil {
-		logFailure("no database pool wired")
-		return
-	}
-	store := idempotency.Store{Pool: d.Pool}
-
-	// Meta redelivers aggressively; known duplicates skip the write path.
-	if seen, err := store.Seen(ctx, idempotencyKey); err == nil && seen {
-		logDuplicate()
-		return
-	}
-
-	processed, err := store.ProcessOnce(ctx, idempotencyKey, func(pgx.Tx) error {
-		// BullMQ add() options -> EnqueueOpts: jobId + deduplication ttl 60s
-		// (whatsapp.controller.ts:140-148); queue policy carries MaxRetry 2.
-		return d.Publisher.Enqueue(ctx, queue.QWebhookProcessing, queue.TaskWebhookProcess, job,
-			&queue.EnqueueOpts{TaskID: idempotencyKey, MaxRetry: 2, UniqueTTL: 60 * time.Second})
-	})
-	switch {
-	case err != nil:
-		logFailure(err.Error())
-	case !processed:
-		logDuplicate() // lost a race with a concurrent delivery of the same message
-	}
+func ww_ingestMessage(ctx context.Context, d WebhookDeps, senderPhone, idempotencyKey string, job ww_jobData) error {
+	return persistWebhookJob(ctx, d.Pool, d.Publisher, events.TypeWhatsAppWebhookReceived, idempotencyKey, job)
 }
 
 // ww_verifySignature ports verifySignature (whatsapp.controller.ts:60-76):

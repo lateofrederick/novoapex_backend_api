@@ -224,17 +224,17 @@ func TestS5_T5_10_SignatureRejectionMatrix(t *testing.T) {
 }
 
 // T5.4 unset WHATSAPP_APP_SECRET -> warn-and-skip, request still processed.
-func TestS5_T5_4_UnsetSecretSkipsVerification(t *testing.T) {
+func TestS5_T5_4_UnsetSecretFailsClosed(t *testing.T) {
 	e := ep_startTest(t)
 	pub := &s5_fakePublisher{}
 	h := s5_mountWebhooks(t, e, pub, "", s5_verifyToken)
 
 	body := s5_waBody("whatsapp_business_account", "WABA1", "PNID1", "wamid.skip1", "+233500000002", nil)
 	rec := s5_postWhatsApp(t, h, body, "") // NO signature header at all
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"ok"`) {
+	if rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
 	}
-	if pub.len() != 1 {
+	if pub.len() != 0 {
 		t.Fatalf("skip-mode must still enqueue, calls=%d", pub.len())
 	}
 }
@@ -452,7 +452,7 @@ func TestS5_MultiMessageFanOut(t *testing.T) {
 }
 
 // Enqueue failure rolls the idempotency row back and STILL answers ok.
-func TestS5_EnqueueFailureRollbackStillOk(t *testing.T) {
+func TestS5_EnqueueFailureRetainsDurableInbox(t *testing.T) {
 	e := ep_startTest(t)
 	pub := &s5_fakePublisher{err: errors.New("redis connection refused")}
 	h := s5_mountWebhooks(t, e, pub, s5_appSecret, s5_verifyToken)
@@ -462,8 +462,8 @@ func TestS5_EnqueueFailureRollbackStillOk(t *testing.T) {
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "ok") {
 		t.Fatalf("enqueue failure must stay transparent: status=%d body=%s", rec.Code, rec.Body.String())
 	}
-	if n := s5_webhookEventCount(t, e); n != 0 {
-		t.Fatalf("failed publish must roll the idempotency row back, found %d", n)
+	if n := s5_webhookEventCount(t, e); n != 1 {
+		t.Fatalf("failed publish must retain the durable idempotency row, found %d", n)
 	}
 }
 

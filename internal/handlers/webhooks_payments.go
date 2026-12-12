@@ -1,35 +1,8 @@
-// Package handlers — Stage 5 payments ingest (T5.11–T5.14, T5.17).
-//
-// webhooks_payments.go ports PaymentsController
-// (apps/api/src/payments/payments.controller.ts):
-//
-//	POST /webhooks/payments/{provider}
-//
-// Source contract (payments.controller.ts:38-127), quoted for parity:
-//
-//  1. unknown provider  -> 400 {"error":"Unknown provider"}  (a plain body,
-//     NOT the Nest exceptions envelope; the brief's "404" was wrong —
-//     SOURCE wins)
-//  2. no raw body       -> 500 {"error":"Server configuration error"}
-//  3. bad signature     -> 400 {"error":"Invalid signature"}
-//  4. enqueue {providerName, rawPayload, receivedAt} onto payment-events
-//     with jobId/dedup id `payment:${providerName}:${externalReference}`
-//     and a 300_000 ms dedup window
-//  5. ALWAYS res.status(200).json({status:'ok'}) — enqueue failures are
-//     logged ('payment_webhook_enqueue_failed') and swallowed.
-//
-// externalReference = data.reference ?? `${providerName}:${Date.now()}`.
-// Signature header selection is x-paystack-signature ?? x-hubtel-signature.
-//
-// DELTA vs the Stage-5 brief: the published payload is the job envelope the
-// Node controller enqueues AND the landed Go worker decodes
-// (workers.PaymentEventJob), NOT a bare NormalisedPaymentEvent — publishing
-// the normalised form would break RegisterPaymentEvents, which parses
-// job.RawPayload itself. Parse coverage is proven at the handler boundary in
-// tests by decoding the captured payload through paystack.ParseWebhookEvent.
+// Signed payment webhooks are persisted before acknowledgment.
 package handlers
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -39,6 +12,8 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/novoapex/novoapex-backend-api/internal/events"
 
 	"github.com/novoapex/novoapex-backend-api/internal/httpx"
 	"github.com/novoapex/novoapex-backend-api/internal/integrations/paystack"
@@ -47,6 +22,7 @@ import (
 
 // PaymentsIngestDeps carries the payments-ingest collaborators.
 type PaymentsIngestDeps struct {
+	Pool           *pgxpool.Pool
 	Publisher      queue.Publisher
 	PaystackSecret string // PAYSTACK_SECRET_KEY
 }
@@ -54,7 +30,7 @@ type PaymentsIngestDeps struct {
 // MountPaymentsIngest registers POST /webhooks/payments/{provider} on r.
 func MountPaymentsIngest(r chi.Router, d PaymentsIngestDeps) {
 	factory := wp_newProviderFactory(d.PaystackSecret)
-	r.Post("/webhooks/payments/{provider}", wp_handle(factory, d.Publisher))
+	r.Post("/webhooks/payments/{provider}", wp_handle(factory, d.Publisher, d.Pool))
 }
 
 // PaymentProvider ports PaymentProvider
@@ -86,7 +62,6 @@ func (p *wp_paystackProvider) VerifyWebhookSignature(body []byte, signature stri
 // one registration.
 type wp_providerFactory struct {
 	providers map[string]PaymentProvider
-	def       PaymentProvider // getDefaultProvider() -> Paystack
 }
 
 func wp_newProviderFactory(paystackSecret string) *wp_providerFactory {
@@ -96,7 +71,6 @@ func wp_newProviderFactory(paystackSecret string) *wp_providerFactory {
 			ps.ProviderName(): ps,
 			// "hubtel": register here when the provider exists
 		},
-		def: ps,
 	}
 }
 
@@ -109,8 +83,6 @@ func (f *wp_providerFactory) GetProvider(name string) (PaymentProvider, error) {
 	return nil, fmt.Errorf("Unknown payment provider: %q. Available providers: %s", //nolint:staticcheck // verbatim payment-provider.factory.ts message
 		name, fmt.Sprint(f.GetAvailableProviders()))
 }
-
-func (f *wp_providerFactory) GetDefault() PaymentProvider { return f.def }
 
 // PaymentProviderNames lists the payment providers accepted at
 // /webhooks/payments/{provider} (PaymentProviderFactory.getAvailableProviders),
@@ -139,7 +111,7 @@ type wp_paymentEventJob struct {
 
 // wp_handle implements handleWebhook; every rejection path answers with the
 // source's exact status + PLAIN body (never the Nest error envelope).
-func wp_handle(factory *wp_providerFactory, publisher queue.Publisher) http.HandlerFunc {
+func wp_handle(factory *wp_providerFactory, publisher queue.Publisher, pool *pgxpool.Pool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
 		providerName := chi.URLParam(r, "provider")
@@ -192,35 +164,18 @@ func wp_handle(factory *wp_providerFactory, publisher queue.Publisher) http.Hand
 			return
 		}
 
-		externalReference := parsed.Data.Reference
-		if externalReference == "" {
-			externalReference = fmt.Sprintf("%s:%d", providerName, time.Now().UnixMilli())
-		}
-
-		err = publisher.Enqueue(ctx, queue.QPaymentEvents, queue.TaskPaymentProcess,
-			wp_paymentEventJob{
-				ProviderName: providerName,
-				RawPayload:   json.RawMessage(rawBody), // verbatim bytes
-				ReceivedAt:   time.Now().UTC().Format("2006-01-02T15:04:05.000Z07:00"),
-			},
-			&queue.EnqueueOpts{
-				TaskID:    "payment:" + providerName + ":" + externalReference,
-				MaxRetry:  4,                 // §B.2 payment-events policy
-				UniqueTTL: 300 * time.Second, // deduplication ttl 300_000 ms
-			})
+		key := fmt.Sprintf("payment:%s:%x", providerName, sha256.Sum256(rawBody))
+		err = persistWebhookJob(ctx, pool, publisher, events.TypePaymentWebhookReceived, key, wp_paymentEventJob{
+			ProviderName: providerName, RawPayload: json.RawMessage(rawBody),
+			ReceivedAt: time.Now().UTC().Format(time.RFC3339Nano),
+		})
 		if err != nil {
-			slog.Error("Failed to enqueue payment webhook",
-				"event", "payment_webhook_enqueue_failed",
-				"providerName", providerName,
-				"error", err.Error())
-		} else {
-			slog.Info("Payment webhook enqueued",
-				"event", "payment_webhook_enqueued",
-				"providerName", providerName,
-				"externalReference", externalReference)
+			slog.Error("Failed to persist payment webhook", "error", err)
+			wp_plainJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "Webhook persistence unavailable"})
+			return
 		}
 
-		// 5. Always return 200 immediately.
+		// Acknowledge durable receipt; Redis delivery may still be pending.
 		wp_plainJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	}
 }
