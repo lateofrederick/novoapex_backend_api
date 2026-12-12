@@ -171,12 +171,63 @@ func (q *Queries) GetProductByIDAndBusiness(ctx context.Context, arg GetProductB
 	return i, err
 }
 
+const listCustomersAfter = `-- name: ListCustomersAfter :many
+SELECT id, business_id, phone, name, acquisition_channel, first_contact_at, last_contact_at, created_at, updated_at, marketing_opt_in
+FROM customers
+WHERE business_id = $1 AND (last_contact_at, id) < ($2::timestamp, $3::text)
+ORDER BY last_contact_at DESC, id DESC
+LIMIT $4
+`
+
+type ListCustomersAfterParams struct {
+	BusinessID string           `json:"business_id"`
+	Column2    pgtype.Timestamp `json:"column_2"`
+	Column3    string           `json:"column_3"`
+	Limit      int32            `json:"limit"`
+}
+
+func (q *Queries) ListCustomersAfter(ctx context.Context, arg ListCustomersAfterParams) ([]Customer, error) {
+	rows, err := q.db.Query(ctx, listCustomersAfter,
+		arg.BusinessID,
+		arg.Column2,
+		arg.Column3,
+		arg.Limit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []Customer
+	for rows.Next() {
+		var i Customer
+		if err := rows.Scan(
+			&i.ID,
+			&i.BusinessID,
+			&i.Phone,
+			&i.Name,
+			&i.AcquisitionChannel,
+			&i.FirstContactAt,
+			&i.LastContactAt,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+			&i.MarketingOptIn,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listCustomersByBusiness = `-- name: ListCustomersByBusiness :many
 
 SELECT id, business_id, phone, name, acquisition_channel, first_contact_at, last_contact_at, created_at, updated_at, marketing_opt_in
 FROM customers
 WHERE business_id = $1
-ORDER BY last_contact_at DESC
+ORDER BY last_contact_at DESC, id DESC
 LIMIT $2 OFFSET $3
 `
 

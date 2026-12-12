@@ -34,7 +34,8 @@ SET status = 'CONVERTED',
     order_id = $2,
     updated_at = CURRENT_TIMESTAMP
 WHERE id = $1
-  AND status IN ('AWAITING_CONFIRMATION', 'CONFIRMED')
+  AND status = 'CONFIRMED'
+  AND expires_at > CURRENT_TIMESTAMP
 `
 
 type ConvertOrderIntentParams struct {

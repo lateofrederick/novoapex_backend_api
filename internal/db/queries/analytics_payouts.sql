@@ -118,3 +118,22 @@ LIMIT $2 OFFSET $3;
 
 -- name: CountPayoutsByBusiness :one
 SELECT COUNT(*)::bigint AS total FROM payouts WHERE business_id = $1;
+
+-- Receipts awaiting reconciliation/refund are not withdrawable. Currency is
+-- checked at the money boundary so unlike currencies are never added.
+-- name: SumWithdrawablePaymentAmounts :one
+SELECT COALESCE(SUM(p.amount),0)::numeric AS total_revenue
+FROM payments p JOIN businesses b ON b.id=p.business_id
+WHERE p.business_id=$1 AND p.status='SUCCESS' AND NOT p.reconciliation_required AND p.currency=b.currency;
+
+-- name: AverageFirstResponseMinutes :one
+-- First delivered free-form response after each inbound in the last 30 days.
+SELECT COALESCE(round(AVG(EXTRACT(EPOCH FROM (response.replied_at - i."timestamp")) / 60.0)), 0)::bigint AS minutes
+FROM inbound_messages i
+JOIN LATERAL (
+ SELECT min(o.created_at) AS replied_at FROM outbound_messages o
+ WHERE o.conversation_id = i.conversation_id AND o.status = 'sent'
+   AND o.message_type IN ('text','image') AND o.delivery_key IS NULL
+   AND o.created_at >= i."timestamp" AND o.created_at <= i."timestamp" + interval '24 hours'
+) response ON true
+WHERE i.business_id = $1 AND i.created_at >= CURRENT_TIMESTAMP - interval '30 days';

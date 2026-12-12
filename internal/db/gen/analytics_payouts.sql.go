@@ -12,6 +12,26 @@ import (
 	"github.com/shopspring/decimal"
 )
 
+const averageFirstResponseMinutes = `-- name: AverageFirstResponseMinutes :one
+SELECT COALESCE(round(AVG(EXTRACT(EPOCH FROM (response.replied_at - i."timestamp")) / 60.0)), 0)::bigint AS minutes
+FROM inbound_messages i
+JOIN LATERAL (
+ SELECT min(o.created_at) AS replied_at FROM outbound_messages o
+ WHERE o.conversation_id = i.conversation_id AND o.status = 'sent'
+   AND o.message_type IN ('text','image') AND o.delivery_key IS NULL
+   AND o.created_at >= i."timestamp" AND o.created_at <= i."timestamp" + interval '24 hours'
+) response ON true
+WHERE i.business_id = $1 AND i.created_at >= CURRENT_TIMESTAMP - interval '30 days'
+`
+
+// First delivered free-form response after each inbound in the last 30 days.
+func (q *Queries) AverageFirstResponseMinutes(ctx context.Context, businessID pgtype.Text) (int64, error) {
+	row := q.db.QueryRow(ctx, averageFirstResponseMinutes, businessID)
+	var minutes int64
+	err := row.Scan(&minutes)
+	return minutes, err
+}
+
 const countConversationsByEscalationReason = `-- name: CountConversationsByEscalationReason :many
 
 SELECT escalation_reason AS reason, COUNT(*)::bigint AS total
@@ -126,16 +146,28 @@ type ListPayoutsByBusinessParams struct {
 	Offset     int32  `json:"offset"`
 }
 
+type ListPayoutsByBusinessRow struct {
+	ID                 string           `json:"id"`
+	BusinessID         string           `json:"business_id"`
+	Amount             decimal.Decimal  `json:"amount"`
+	Currency           string           `json:"currency"`
+	Status             PaymentStatus    `json:"status"`
+	Reference          pgtype.Text      `json:"reference"`
+	PaystackTransferID pgtype.Text      `json:"paystack_transfer_id"`
+	CreatedAt          pgtype.Timestamp `json:"created_at"`
+	UpdatedAt          pgtype.Timestamp `json:"updated_at"`
+}
+
 // Payout history (payouts.service getHistory) -------------------------------
-func (q *Queries) ListPayoutsByBusiness(ctx context.Context, arg ListPayoutsByBusinessParams) ([]Payout, error) {
+func (q *Queries) ListPayoutsByBusiness(ctx context.Context, arg ListPayoutsByBusinessParams) ([]ListPayoutsByBusinessRow, error) {
 	rows, err := q.db.Query(ctx, listPayoutsByBusiness, arg.BusinessID, arg.Limit, arg.Offset)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var items []Payout
+	var items []ListPayoutsByBusinessRow
 	for rows.Next() {
-		var i Payout
+		var i ListPayoutsByBusinessRow
 		if err := rows.Scan(
 			&i.ID,
 			&i.BusinessID,
@@ -355,6 +387,21 @@ type SumSuccessfulPaymentAmountsBetweenParams struct {
 // getTotalRevenue with an inclusive paidAt window.
 func (q *Queries) SumSuccessfulPaymentAmountsBetween(ctx context.Context, arg SumSuccessfulPaymentAmountsBetweenParams) (decimal.Decimal, error) {
 	row := q.db.QueryRow(ctx, sumSuccessfulPaymentAmountsBetween, arg.BusinessID, arg.PaidAt, arg.PaidAt_2)
+	var total_revenue decimal.Decimal
+	err := row.Scan(&total_revenue)
+	return total_revenue, err
+}
+
+const sumWithdrawablePaymentAmounts = `-- name: SumWithdrawablePaymentAmounts :one
+SELECT COALESCE(SUM(p.amount),0)::numeric AS total_revenue
+FROM payments p JOIN businesses b ON b.id=p.business_id
+WHERE p.business_id=$1 AND p.status='SUCCESS' AND NOT p.reconciliation_required AND p.currency=b.currency
+`
+
+// Receipts awaiting reconciliation/refund are not withdrawable. Currency is
+// checked at the money boundary so unlike currencies are never added.
+func (q *Queries) SumWithdrawablePaymentAmounts(ctx context.Context, businessID string) (decimal.Decimal, error) {
+	row := q.db.QueryRow(ctx, sumWithdrawablePaymentAmounts, businessID)
 	var total_revenue decimal.Decimal
 	err := row.Scan(&total_revenue)
 	return total_revenue, err

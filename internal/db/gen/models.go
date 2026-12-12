@@ -319,16 +319,27 @@ type BusinessLocation struct {
 }
 
 type Conversation struct {
-	ID                 string            `json:"id"`
-	BusinessID         string            `json:"business_id"`
-	CustomerID         pgtype.Text       `json:"customer_id"`
-	CustomerPhone      string            `json:"customer_phone"`
-	State              ConversationState `json:"state"`
-	IsEscalatedToHuman bool              `json:"is_escalated_to_human"`
-	Language           string            `json:"language"`
-	EscalationReason   pgtype.Text       `json:"escalation_reason"`
-	CreatedAt          pgtype.Timestamp  `json:"created_at"`
-	UpdatedAt          pgtype.Timestamp  `json:"updated_at"`
+	ID                      string            `json:"id"`
+	BusinessID              string            `json:"business_id"`
+	CustomerID              pgtype.Text       `json:"customer_id"`
+	CustomerPhone           string            `json:"customer_phone"`
+	State                   ConversationState `json:"state"`
+	IsEscalatedToHuman      bool              `json:"is_escalated_to_human"`
+	Language                string            `json:"language"`
+	EscalationReason        pgtype.Text       `json:"escalation_reason"`
+	CreatedAt               pgtype.Timestamp  `json:"created_at"`
+	UpdatedAt               pgtype.Timestamp  `json:"updated_at"`
+	ProcessingGeneration    int64             `json:"processing_generation"`
+	InboundVersion          int64             `json:"inbound_version"`
+	ProcessedInboundVersion int64             `json:"processed_inbound_version"`
+	ProcessingToken         pgtype.Text       `json:"processing_token"`
+	ProcessingExpiresAt     pgtype.Timestamp  `json:"processing_expires_at"`
+}
+
+type ConversationDeliveryLease struct {
+	ConversationID string           `json:"conversation_id"`
+	Token          string           `json:"token"`
+	ExpiresAt      pgtype.Timestamp `json:"expires_at"`
 }
 
 type Customer struct {
@@ -374,16 +385,20 @@ type DeviceToken struct {
 }
 
 type DomainEvent struct {
-	ID            string           `json:"id"`
-	AggregateType string           `json:"aggregate_type"`
-	AggregateID   string           `json:"aggregate_id"`
-	EventType     string           `json:"event_type"`
-	Payload       []byte           `json:"payload"`
-	OccurredAt    pgtype.Timestamp `json:"occurred_at"`
-	PublishedAt   pgtype.Timestamp `json:"published_at"`
-	Attempts      int32            `json:"attempts"`
-	LastError     pgtype.Text      `json:"last_error"`
-	Status        EventStatus      `json:"status"`
+	ID                string           `json:"id"`
+	AggregateType     string           `json:"aggregate_type"`
+	AggregateID       string           `json:"aggregate_id"`
+	EventType         string           `json:"event_type"`
+	Payload           []byte           `json:"payload"`
+	OccurredAt        pgtype.Timestamp `json:"occurred_at"`
+	PublishedAt       pgtype.Timestamp `json:"published_at"`
+	Attempts          int32            `json:"attempts"`
+	LastError         pgtype.Text      `json:"last_error"`
+	Status            EventStatus      `json:"status"`
+	PayloadBytes      []byte           `json:"payload_bytes"`
+	DispatchToken     pgtype.Text      `json:"dispatch_token"`
+	DispatchExpiresAt pgtype.Timestamp `json:"dispatch_expires_at"`
+	NextAttemptAt     pgtype.Timestamp `json:"next_attempt_at"`
 }
 
 type Faq struct {
@@ -458,38 +473,44 @@ type OrderItem struct {
 }
 
 type OutboundMessage struct {
-	ID                string           `json:"id"`
-	WhatsappMessageID pgtype.Text      `json:"whatsapp_message_id"`
-	RecipientPhone    string           `json:"recipient_phone"`
-	MessageType       string           `json:"message_type"`
-	TextContent       pgtype.Text      `json:"text_content"`
-	TemplateName      pgtype.Text      `json:"template_name"`
-	RawPayload        []byte           `json:"raw_payload"`
-	MetaResponse      []byte           `json:"meta_response"`
-	Status            string           `json:"status"`
-	BusinessID        pgtype.Text      `json:"business_id"`
-	ConversationID    pgtype.Text      `json:"conversation_id"`
-	CreatedAt         pgtype.Timestamp `json:"created_at"`
-	ImageUrl          pgtype.Text      `json:"image_url"`
-	ProductID         pgtype.Text      `json:"product_id"`
-	Seq               pgtype.Int8      `json:"seq"`
+	ID                   string           `json:"id"`
+	WhatsappMessageID    pgtype.Text      `json:"whatsapp_message_id"`
+	RecipientPhone       string           `json:"recipient_phone"`
+	MessageType          string           `json:"message_type"`
+	TextContent          pgtype.Text      `json:"text_content"`
+	TemplateName         pgtype.Text      `json:"template_name"`
+	RawPayload           []byte           `json:"raw_payload"`
+	MetaResponse         []byte           `json:"meta_response"`
+	Status               string           `json:"status"`
+	BusinessID           pgtype.Text      `json:"business_id"`
+	ConversationID       pgtype.Text      `json:"conversation_id"`
+	CreatedAt            pgtype.Timestamp `json:"created_at"`
+	ImageUrl             pgtype.Text      `json:"image_url"`
+	ProductID            pgtype.Text      `json:"product_id"`
+	Seq                  pgtype.Int8      `json:"seq"`
+	DeliveryKey          pgtype.Text      `json:"delivery_key"`
+	AutomationGeneration pgtype.Int8      `json:"automation_generation"`
+	DeliveryToken        pgtype.Text      `json:"delivery_token"`
+	DeliveryStartedAt    pgtype.Timestamp `json:"delivery_started_at"`
 }
 
 type Payment struct {
-	ID                string           `json:"id"`
-	BusinessID        string           `json:"business_id"`
-	CustomerID        pgtype.Text      `json:"customer_id"`
-	OrderID           pgtype.Text      `json:"order_id"`
-	ExternalReference pgtype.Text      `json:"external_reference"`
-	Amount            decimal.Decimal  `json:"amount"`
-	Currency          string           `json:"currency"`
-	Provider          string           `json:"provider"`
-	Network           pgtype.Text      `json:"network"`
-	Status            PaymentStatus    `json:"status"`
-	PaidAt            pgtype.Timestamp `json:"paid_at"`
-	ReconciledAt      pgtype.Timestamp `json:"reconciled_at"`
-	RawWebhookPayload []byte           `json:"raw_webhook_payload"`
-	CreatedAt         pgtype.Timestamp `json:"created_at"`
+	ID                     string           `json:"id"`
+	BusinessID             string           `json:"business_id"`
+	CustomerID             pgtype.Text      `json:"customer_id"`
+	OrderID                pgtype.Text      `json:"order_id"`
+	ExternalReference      pgtype.Text      `json:"external_reference"`
+	Amount                 decimal.Decimal  `json:"amount"`
+	Currency               string           `json:"currency"`
+	Provider               string           `json:"provider"`
+	Network                pgtype.Text      `json:"network"`
+	Status                 PaymentStatus    `json:"status"`
+	PaidAt                 pgtype.Timestamp `json:"paid_at"`
+	ReconciledAt           pgtype.Timestamp `json:"reconciled_at"`
+	RawWebhookPayload      []byte           `json:"raw_webhook_payload"`
+	CreatedAt              pgtype.Timestamp `json:"created_at"`
+	ReconciliationRequired bool             `json:"reconciliation_required"`
+	ReconciliationReason   pgtype.Text      `json:"reconciliation_reason"`
 }
 
 type Payout struct {
@@ -502,6 +523,7 @@ type Payout struct {
 	PaystackTransferID pgtype.Text      `json:"paystack_transfer_id"`
 	CreatedAt          pgtype.Timestamp `json:"created_at"`
 	UpdatedAt          pgtype.Timestamp `json:"updated_at"`
+	TransferReversedAt pgtype.Timestamp `json:"transfer_reversed_at"`
 }
 
 type Product struct {

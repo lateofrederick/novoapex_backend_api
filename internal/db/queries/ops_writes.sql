@@ -17,7 +17,7 @@ WHERE id = $2 AND business_id = $3;
 -- untouched.
 -- name: EscalateConversationByID :execrows
 UPDATE conversations
-SET is_escalated_to_human = true, state = 'ESCALATED', updated_at = CURRENT_TIMESTAMP
+SET is_escalated_to_human = true, state = 'ESCALATED', processing_generation = processing_generation + 1, updated_at = CURRENT_TIMESTAMP
 WHERE id = $1;
 
 -- Conversation ops ----------------------------------------------------------
@@ -26,14 +26,14 @@ WHERE id = $1;
 -- updateMany {id, businessId} -> isEscalatedToHuman=true, state='ESCALATED'.
 -- name: TakeoverConversation :execrows
 UPDATE conversations
-SET is_escalated_to_human = true, state = 'ESCALATED', updated_at = CURRENT_TIMESTAMP
+SET is_escalated_to_human = true, state = 'ESCALATED', processing_generation = processing_generation + 1, updated_at = CURRENT_TIMESTAMP
 WHERE id = $1 AND business_id = $2;
 
 -- ConversationsService.release (conversations.service.ts:103-114):
 -- updateMany {id, businessId} -> isEscalatedToHuman=false, state='LEAD'.
 -- name: ReleaseConversation :execrows
 UPDATE conversations
-SET is_escalated_to_human = false, state = 'LEAD', updated_at = CURRENT_TIMESTAMP
+SET is_escalated_to_human = false, state = 'LEAD', processing_generation = processing_generation + 1, updated_at = CURRENT_TIMESTAMP
 WHERE id = $1 AND business_id = $2;
 
 -- reply ownership probe + business join (conversations.service.ts:117-124:
@@ -77,7 +77,7 @@ INSERT INTO payouts
     (id, business_id, amount, currency, reference, status, created_at, updated_at)
 VALUES ($1, $2, $3, $4, $5, 'PENDING', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
 RETURNING id, business_id, amount, currency, status, reference,
-          paystack_transfer_id, created_at, updated_at;
+          paystack_transfer_id, created_at, updated_at, transfer_reversed_at;
 
 -- Cache the freshly created transfer recipient on the business
 -- (payouts.service.ts:176-179).
@@ -88,12 +88,12 @@ WHERE id = $2;
 -- Phase 2 completion: store transfer code + final status
 -- (payouts.service.ts:192-198).
 -- name: CompletePayout :one
-UPDATE payouts SET paystack_transfer_id = $1, status = $2, updated_at = CURRENT_TIMESTAMP
+UPDATE payouts SET paystack_transfer_id = $1, status = CASE WHEN status = 'PENDING' AND transfer_reversed_at IS NULL THEN $2 ELSE status END, updated_at = CURRENT_TIMESTAMP
 WHERE id = $3
 RETURNING id, business_id, amount, currency, status, reference,
-          paystack_transfer_id, created_at, updated_at;
+          paystack_transfer_id, created_at, updated_at, transfer_reversed_at;
 
 -- Failure release (payouts.service.ts:201-205): FAILED payouts stop counting
 -- against the available balance.
 -- name: MarkPayoutFailed :execrows
-UPDATE payouts SET status = 'FAILED', updated_at = CURRENT_TIMESTAMP WHERE id = $1;
+UPDATE payouts SET status = 'FAILED', updated_at = CURRENT_TIMESTAMP WHERE id = $1 AND status = 'PENDING';

@@ -8,8 +8,15 @@
 SELECT id, business_id, phone, name, acquisition_channel, first_contact_at, last_contact_at, created_at, updated_at, marketing_opt_in
 FROM customers
 WHERE business_id = $1
-ORDER BY last_contact_at DESC
+ORDER BY last_contact_at DESC, id DESC
 LIMIT $2 OFFSET $3;
+
+-- name: ListCustomersAfter :many
+SELECT id, business_id, phone, name, acquisition_channel, first_contact_at, last_contact_at, created_at, updated_at, marketing_opt_in
+FROM customers
+WHERE business_id = $1 AND (last_contact_at, id) < ($2::timestamp, $3::text)
+ORDER BY last_contact_at DESC, id DESC
+LIMIT $4;
 
 -- name: CountCustomersByBusiness :one
 SELECT COUNT(*)::bigint AS total FROM customers WHERE business_id = $1;

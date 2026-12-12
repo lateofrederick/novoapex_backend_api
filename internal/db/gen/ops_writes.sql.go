@@ -13,10 +13,10 @@ import (
 )
 
 const completePayout = `-- name: CompletePayout :one
-UPDATE payouts SET paystack_transfer_id = $1, status = $2, updated_at = CURRENT_TIMESTAMP
+UPDATE payouts SET paystack_transfer_id = $1, status = CASE WHEN status = 'PENDING' AND transfer_reversed_at IS NULL THEN $2 ELSE status END, updated_at = CURRENT_TIMESTAMP
 WHERE id = $3
 RETURNING id, business_id, amount, currency, status, reference,
-          paystack_transfer_id, created_at, updated_at
+          paystack_transfer_id, created_at, updated_at, transfer_reversed_at
 `
 
 type CompletePayoutParams struct {
@@ -40,13 +40,14 @@ func (q *Queries) CompletePayout(ctx context.Context, arg CompletePayoutParams) 
 		&i.PaystackTransferID,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.TransferReversedAt,
 	)
 	return i, err
 }
 
 const escalateConversationByID = `-- name: EscalateConversationByID :execrows
 UPDATE conversations
-SET is_escalated_to_human = true, state = 'ESCALATED', updated_at = CURRENT_TIMESTAMP
+SET is_escalated_to_human = true, state = 'ESCALATED', processing_generation = processing_generation + 1, updated_at = CURRENT_TIMESTAMP
 WHERE id = $1
 `
 
@@ -196,7 +197,7 @@ INSERT INTO payouts
     (id, business_id, amount, currency, reference, status, created_at, updated_at)
 VALUES ($1, $2, $3, $4, $5, 'PENDING', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
 RETURNING id, business_id, amount, currency, status, reference,
-          paystack_transfer_id, created_at, updated_at
+          paystack_transfer_id, created_at, updated_at, transfer_reversed_at
 `
 
 type InsertPendingPayoutParams struct {
@@ -228,6 +229,7 @@ func (q *Queries) InsertPendingPayout(ctx context.Context, arg InsertPendingPayo
 		&i.PaystackTransferID,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.TransferReversedAt,
 	)
 	return i, err
 }
@@ -247,7 +249,7 @@ func (q *Queries) LockPayoutBalanceKey(ctx context.Context, hashtext string) err
 }
 
 const markPayoutFailed = `-- name: MarkPayoutFailed :execrows
-UPDATE payouts SET status = 'FAILED', updated_at = CURRENT_TIMESTAMP WHERE id = $1
+UPDATE payouts SET status = 'FAILED', updated_at = CURRENT_TIMESTAMP WHERE id = $1 AND status = 'PENDING'
 `
 
 // Failure release (payouts.service.ts:201-205): FAILED payouts stop counting
@@ -262,7 +264,7 @@ func (q *Queries) MarkPayoutFailed(ctx context.Context, id string) (int64, error
 
 const releaseConversation = `-- name: ReleaseConversation :execrows
 UPDATE conversations
-SET is_escalated_to_human = false, state = 'LEAD', updated_at = CURRENT_TIMESTAMP
+SET is_escalated_to_human = false, state = 'LEAD', processing_generation = processing_generation + 1, updated_at = CURRENT_TIMESTAMP
 WHERE id = $1 AND business_id = $2
 `
 
@@ -304,7 +306,7 @@ func (q *Queries) SetPaystackRecipientCode(ctx context.Context, arg SetPaystackR
 const takeoverConversation = `-- name: TakeoverConversation :execrows
 
 UPDATE conversations
-SET is_escalated_to_human = true, state = 'ESCALATED', updated_at = CURRENT_TIMESTAMP
+SET is_escalated_to_human = true, state = 'ESCALATED', processing_generation = processing_generation + 1, updated_at = CURRENT_TIMESTAMP
 WHERE id = $1 AND business_id = $2
 `
 
