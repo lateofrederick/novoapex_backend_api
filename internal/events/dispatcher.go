@@ -12,11 +12,13 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"strings"
 	"time"
 
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/novoapex/novoapex-backend-api/internal/observability/metrics"
 	"github.com/novoapex/novoapex-backend-api/internal/queue"
 )
 
@@ -72,136 +74,138 @@ func (d *Dispatcher) batchSize() int {
 // Run blocks, LISTENing on the event channel and draining on every
 // notification (plus a poll backstop) until ctx is cancelled.
 func (d *Dispatcher) Run(ctx context.Context) error {
-	conn, err := d.Pool.Acquire(ctx)
-	if err != nil {
-		return fmt.Errorf("events: acquire notify connection: %w", err)
-	}
-	defer conn.Release()
-
-	if _, err := conn.Exec(ctx, "LISTEN "+ChannelName); err != nil {
-		return fmt.Errorf("events: listen %s: %w", ChannelName, err)
-	}
-	pgConn := conn.Conn()
-
-	for {
-		if _, err := d.Drain(ctx); err != nil {
-			slog.Error("events: drain failed", "err", err)
+	for ctx.Err() == nil {
+		// A dedicated listener must not reserve a worker pool slot indefinitely.
+		conn, err := pgx.ConnectConfig(ctx, d.Pool.Config().ConnConfig.Copy())
+		if err == nil {
+			_, err = conn.Exec(ctx, "LISTEN "+ChannelName)
 		}
-
-		// Wait for the next notification, bounded by the poll backstop so a
-		// lost notification still gets drained on the next tick.
-		waitCtx, cancel := context.WithTimeout(ctx, d.pollInterval())
-		_, waitErr := pgConn.WaitForNotification(waitCtx)
-		cancel()
-		if waitErr != nil {
-			if ctx.Err() != nil {
-				return ctx.Err()
+		if err == nil {
+			for ctx.Err() == nil {
+				for {
+					n, drainErr := d.Drain(ctx)
+					if drainErr != nil {
+						slog.Error("events: drain failed", "err", drainErr)
+						break
+					}
+					if n < d.batchSize() {
+						break
+					}
+				}
+				waitCtx, cancel := context.WithTimeout(ctx, d.pollInterval())
+				_, waitErr := conn.WaitForNotification(waitCtx)
+				cancel()
+				if waitErr != nil && !errors.Is(waitErr, context.DeadlineExceeded) {
+					err = waitErr
+					break
+				}
 			}
-			// Timeout: loop and drain again (backstop recovery).
+		}
+		if conn != nil {
+			_ = conn.Close(context.WithoutCancel(ctx))
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		slog.Error("events: listener reconnecting", "err", err)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(d.pollInterval()):
 		}
 	}
+	return ctx.Err()
 }
 
-// Drain publishes every currently-PENDING event to its subscribers, marking
-// each PUBLISHED on success or recording a failed attempt (DEAD after the max).
-// A single advisory lock makes the drain a singleton across worker replicas.
+// Drain claims rows with short statements, publishes outside a transaction,
+// then acknowledges with the lease token. Concurrent replicas can drain safely.
 func (d *Dispatcher) Drain(ctx context.Context) (int, error) {
-	tx, err := d.Pool.Begin(ctx)
-	if err != nil {
-		return 0, fmt.Errorf("events: begin drain tx: %w", err)
+	var count int64
+	var age float64
+	if err := d.Pool.QueryRow(ctx, `SELECT count(*),COALESCE(EXTRACT(EPOCH FROM CURRENT_TIMESTAMP-min(occurred_at)),0)::float8 FROM domain_events WHERE status='PENDING'`).Scan(&count, &age); err == nil {
+		metrics.PendingEvents.Set(float64(count))
+		metrics.OldestEventAge.Set(age)
 	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('event-dispatcher'))`); err != nil {
-		return 0, fmt.Errorf("events: advisory lock: %w", err)
-	}
-
-	rows, err := tx.Query(ctx, `
-		SELECT id, aggregate_id, event_type, payload::text, attempts
-		  FROM domain_events
-		 WHERE status = 'PENDING'
-		 ORDER BY occurred_at
-		 LIMIT $1`, d.batchSize())
-	if err != nil {
-		return 0, fmt.Errorf("events: query pending: %w", err)
-	}
-
-	type pending struct {
-		id          string
-		aggregateID string
-		eventType   string
-		payload     string
-		attempts    int
-	}
-	var events []pending
-	for rows.Next() {
-		var p pending
-		if err := rows.Scan(&p.id, &p.aggregateID, &p.eventType, &p.payload, &p.attempts); err != nil {
-			rows.Close()
-			return 0, fmt.Errorf("events: scan pending: %w", err)
-		}
-		events = append(events, p)
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return 0, fmt.Errorf("events: iterate pending: %w", err)
-	}
-	rows.Close()
-
-	if len(events) == 0 {
-		return 0, tx.Commit(ctx)
-	}
-
 	published := 0
-	for _, ev := range events {
-		if err := d.publish(ctx, ev.eventType, ev.payload); err != nil {
-			attempts := ev.attempts + 1
-			status := "PENDING"
-			if attempts >= d.maxAttempts() {
-				status = "DEAD"
-			}
-			if _, uerr := tx.Exec(ctx,
-				`UPDATE domain_events SET attempts = $2, last_error = $3, status = $4 WHERE id = $1`,
-				ev.id, attempts, err.Error(), status); uerr != nil {
-				return 0, fmt.Errorf("events: record failed publish: %w", uerr)
-			}
-			if status == "DEAD" {
-				slog.Error("domain event permanently failed (dead letter)",
-					"event", "event_dead_letter",
-					"eventType", ev.eventType,
-					"aggregateId", ev.aggregateID,
-					"severity", "fatal",
-					"err", err)
-				if DeadLetterHook != nil {
-					DeadLetterHook(ev.eventType, ev.aggregateID, err)
-				}
-			} else {
-				slog.Error("events: publish failed",
-					"eventType", ev.eventType, "attempts", attempts, "err", err)
-			}
-			continue
+	for i := 0; i < d.batchSize(); i++ {
+		ok, found, err := d.dispatch(ctx, "")
+		if err != nil {
+			return published, err
 		}
-		if _, uerr := tx.Exec(ctx,
-			`UPDATE domain_events SET status = 'PUBLISHED', published_at = CURRENT_TIMESTAMP WHERE id = $1`,
-			ev.id); uerr != nil {
-			return 0, fmt.Errorf("events: mark published: %w", uerr)
+		if !found {
+			break
 		}
-		slog.Info("domain event published",
-			"event", "event_published",
-			"eventType", ev.eventType,
-			"aggregateId", ev.aggregateID)
-		published++
-	}
-
-	if err := tx.Commit(ctx); err != nil {
-		return 0, fmt.Errorf("events: commit drain: %w", err)
+		if ok {
+			published++
+		}
 	}
 	return published, nil
 }
 
+// DispatchID opportunistically delivers a durably stored webhook. A worker
+// replica may already hold its lease; in that case the HTTP request need not wait.
+func (d *Dispatcher) DispatchID(ctx context.Context, id string) error {
+	_, _, err := d.dispatch(ctx, id)
+	return err
+}
+
+func (d *Dispatcher) dispatch(ctx context.Context, id string) (bool, bool, error) {
+	token := uuid.NewString()
+	var eventID, aggregateID, eventType, payload string
+	var attempts int
+	err := d.Pool.QueryRow(ctx, `
+ WITH candidate AS (
+  SELECT id FROM domain_events
+  WHERE status = 'PENDING' AND next_attempt_at <= CURRENT_TIMESTAMP
+    AND (dispatch_expires_at IS NULL OR dispatch_expires_at < CURRENT_TIMESTAMP)
+    AND ($1 = '' OR id = $1)
+  ORDER BY occurred_at, id LIMIT 1 FOR UPDATE SKIP LOCKED
+ )
+ UPDATE domain_events e SET dispatch_token = $2,
+   dispatch_expires_at = CURRENT_TIMESTAMP + interval '30 seconds'
+ FROM candidate c WHERE e.id = c.id
+ RETURNING e.id, e.aggregate_id, e.event_type, COALESCE(convert_from(e.payload_bytes, 'UTF8'), e.payload::text), e.attempts`, id, token).
+		Scan(&eventID, &aggregateID, &eventType, &payload, &attempts)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, false, nil
+	}
+	if err != nil {
+		return false, false, fmt.Errorf("events: claim: %w", err)
+	}
+	publishCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	publishErr := d.publish(publishCtx, eventType, payload, aggregateID)
+	cancel()
+	if publishErr != nil {
+		attempts++
+		status := "PENDING"
+		if d.MaxAttempts >= 0 && attempts >= d.maxAttempts() {
+			status = "DEAD"
+		}
+		_, err = d.Pool.Exec(ctx, `UPDATE domain_events SET attempts=$3, last_error=$4,
+    status=$5, dispatch_token=NULL, dispatch_expires_at=NULL,
+    next_attempt_at=CURRENT_TIMESTAMP + interval '5 seconds'
+    WHERE id=$1 AND dispatch_token=$2`, eventID, token, attempts, publishErr.Error(), status)
+		if err != nil {
+			return false, true, fmt.Errorf("events: release failed claim: %w", err)
+		}
+		if status == "DEAD" && DeadLetterHook != nil {
+			DeadLetterHook(eventType, aggregateID, publishErr)
+		}
+		slog.Error("events: publish failed", "eventType", eventType, "attempts", attempts, "status", status, "err", publishErr)
+		return false, true, nil
+	}
+	tag, err := d.Pool.Exec(ctx, `UPDATE domain_events SET status='PUBLISHED',
+   published_at=CURRENT_TIMESTAMP, dispatch_token=NULL, dispatch_expires_at=NULL,
+   last_error=NULL WHERE id=$1 AND dispatch_token=$2`, eventID, token)
+	if err != nil {
+		return false, true, fmt.Errorf("events: acknowledge: %w", err)
+	}
+	return tag.RowsAffected() == 1, true, nil
+}
+
 // publish fans one event out to every subscriber. An event with no subscribers
 // is treated as handled (marked PUBLISHED), never retried.
-func (d *Dispatcher) publish(ctx context.Context, eventType, payload string) error {
+func (d *Dispatcher) publish(ctx context.Context, eventType, payload, aggregateID string) error {
 	subs := d.Subscriptions[eventType]
 	if len(subs) == 0 {
 		return nil
@@ -209,27 +213,21 @@ func (d *Dispatcher) publish(ctx context.Context, eventType, payload string) err
 	if d.Publisher == nil {
 		return errors.New("events: dispatcher has no publisher")
 	}
-	v, err := decodePayload(payload)
-	if err != nil {
-		return fmt.Errorf("events: decode %s payload: %w", eventType, err)
+	v := json.RawMessage(payload)
+	if !json.Valid(v) {
+		return fmt.Errorf("events: invalid %s payload", eventType)
 	}
 	for _, sub := range subs {
-		if err := d.Publisher.Enqueue(ctx, sub.Queue, sub.TaskType, v, nil); err != nil {
+		var opts *queue.EnqueueOpts
+		switch eventType {
+		case TypeWhatsAppWebhookReceived:
+			opts = &queue.EnqueueOpts{TaskID: aggregateID, MaxRetry: 2}
+		case TypePaymentWebhookReceived:
+			opts = &queue.EnqueueOpts{TaskID: aggregateID, MaxRetry: 4}
+		}
+		if err := d.Publisher.Enqueue(ctx, sub.Queue, sub.TaskType, v, opts); err != nil {
 			return fmt.Errorf("events: enqueue %s to %s: %w", eventType, sub.TaskType, err)
 		}
 	}
 	return nil
-}
-
-// decodePayload round-trips the event payload through the JSON decoder with
-// UseNumber so the value re-marshals exactly (no float64 coercion) when handed
-// to Publisher.Enqueue.
-func decodePayload(raw string) (any, error) {
-	dec := json.NewDecoder(strings.NewReader(raw))
-	dec.UseNumber()
-	var v any
-	if err := dec.Decode(&v); err != nil {
-		return nil, err
-	}
-	return v, nil
 }

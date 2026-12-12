@@ -21,10 +21,9 @@ import (
 //
 // BEHAVIOUR: when the window is full the middleware BLOCKS (polling) until a
 // slot opens, matching BullMQ semantics where a throttled job waits in the
-// queue rather than failing. Only if the block would exceed maxBlockWait (or
-// the task context is cancelled, e.g. graceful shutdown) does the handler
-// return a *RateLimitedError, which retryDelay maps to a flat reschedule after
-// the window instead of exponential backoff.
+// queue rather than failing. A saturated handler returns a RateLimitedError
+// immediately. The scheduler reschedules it without spending business retries
+// or occupying the worker slot for the duration of a rate window.
 
 const (
 	// rateLimitKeyPrefix namespaces limiter counters away from asynq's keys.
@@ -33,20 +32,7 @@ const (
 	// minRetryDelay floors RateLimitedError reschedules so a pathological
 	// zero-length window cannot spin the broker.
 	minRetryDelay = 250 * time.Millisecond
-
-	// pollInterval caps how often a blocked handler re-checks the window.
-	pollInterval = 250 * time.Millisecond
 )
-
-// maxBlockWait bounds inline waiting. Windows are ≤10s in the §B.2 table, so
-// waiting up to two windows always suffices; beyond that we hand the wait off
-// to the scheduler via RateLimitedError instead of pinning a goroutine.
-func maxBlockWait(window time.Duration) time.Duration {
-	if w := 2 * window; w > 0 {
-		return w
-	}
-	return 30 * time.Second
-}
 
 // RateLimitedError signals that the per-queue limiter is saturated. The
 // server's RetryDelayFunc reschedules the task flat after RetryIn — it does
@@ -132,38 +118,18 @@ func (l *rateLimiter) allow(ctx context.Context, queueName string, limit int, wi
 func (s *Server) rateLimited(queueName string, p QueuePolicy) func(next Handler) Handler {
 	return func(next Handler) Handler {
 		return func(ctx context.Context, payload []byte) error {
-			started := time.Now()
-			blockCap := maxBlockWait(p.RateWindow)
-			for {
-				// Check cancellation before touching redis: a dead context is
-				// a requeue signal, never a reason to fail-open.
-				if ctx.Err() != nil {
-					return &RateLimitedError{Queue: queueName, RetryIn: minRetryDelay, Deadline: true}
-				}
-				wait, ok, err := s.rdb.allow(ctx, queueName, p.RateLimit, p.RateWindow)
-				if err != nil {
-					// Fail-open on limiter infrastructure errors: BullMQ
-					// throttling must not turn a healthy job into a failure.
-					s.log.Error("ratelimit: redis error; allowing task", slog.Any("error", err))
-					return next(ctx, payload)
-				}
-				if ok {
-					return next(ctx, payload)
-				}
-				if waited := time.Since(started); waited >= blockCap || wait > blockCap {
-					// Hand the remaining wait off to the scheduler instead of
-					// pinning the worker slot indefinitely.
-					return &RateLimitedError{Queue: queueName, RetryIn: wait}
-				}
-				s.log.Debug("ratelimit: window full; task waits",
-					slog.String("queue", queueName),
-					slog.Duration("wait", wait))
-				select {
-				case <-ctx.Done():
-					return &RateLimitedError{Queue: queueName, RetryIn: minRetryDelay, Deadline: true}
-				case <-time.After(min(wait, pollInterval)):
-				}
+			if ctx.Err() != nil {
+				return &RateLimitedError{Queue: queueName, RetryIn: minRetryDelay, Deadline: true}
 			}
+			wait, ok, err := s.rdb.allow(ctx, queueName, p.RateLimit, p.RateWindow)
+			if err != nil {
+				s.log.Error("ratelimit: redis unavailable", slog.Any("error", err))
+				return &RateLimitedError{Queue: queueName, RetryIn: time.Second}
+			}
+			if !ok {
+				return &RateLimitedError{Queue: queueName, RetryIn: wait}
+			}
+			return next(ctx, payload)
 		}
 	}
 }

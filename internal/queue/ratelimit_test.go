@@ -96,7 +96,7 @@ func TestS6RateLimitedTasksWaitNotFail(t *testing.T) {
 	defer func() { _ = client.Close() }()
 	for i := 0; i < total; i++ {
 		if err := client.Enqueue(ctx, queue, taskType, map[string]any{"i": i},
-			&EnqueueOpts{TaskID: fmt.Sprintf("s6rl-%d", i)}); err != nil {
+			&EnqueueOpts{TaskID: fmt.Sprintf("s6rl-%d", i), MaxRetry: 1}); err != nil {
 			t.Fatalf("enqueue %d: %v", i, err)
 		}
 	}

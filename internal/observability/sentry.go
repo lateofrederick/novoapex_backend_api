@@ -3,7 +3,6 @@ package observability
 import (
 	"encoding/json"
 	"net/http"
-	"os"
 	"strconv"
 	"strings"
 
@@ -225,8 +224,4 @@ func scrubJSONString(data string) string {
 		return data
 	}
 	return string(encoded)
-}
-
-func EnvGetter() func(string) string {
-	return os.Getenv
 }

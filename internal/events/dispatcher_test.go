@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -22,11 +23,14 @@ type capturedJob struct {
 }
 
 type capturePublisher struct {
+	mu   sync.Mutex
 	jobs []capturedJob
 	fail bool
 }
 
 func (p *capturePublisher) Enqueue(_ context.Context, q, taskType string, payload any, _ *queue.EnqueueOpts) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	if p.fail {
 		return errors.New("publish boom")
 	}
@@ -36,6 +40,12 @@ func (p *capturePublisher) Enqueue(_ context.Context, q, taskType string, payloa
 	}
 	p.jobs = append(p.jobs, capturedJob{queue: q, taskType: taskType, payload: b})
 	return nil
+}
+
+func (p *capturePublisher) snapshot() []capturedJob {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]capturedJob(nil), p.jobs...)
 }
 
 func evtStartDB(t *testing.T) *pgxpool.Pool {
@@ -108,8 +118,8 @@ func TestDispatcherDrainPublishesAndMarks(t *testing.T) {
 	if published != 1 {
 		t.Fatalf("published = %d, want 1", published)
 	}
-	if len(pub.jobs) != 2 {
-		t.Fatalf("enqueued jobs = %d, want 2 (one per subscriber)", len(pub.jobs))
+	if len(pub.snapshot()) != 2 {
+		t.Fatalf("enqueued jobs = %d, want 2 (one per subscriber)", len(pub.snapshot()))
 	}
 	status, attempts := eventStatus(t, pool, "order-1")
 	if status != "PUBLISHED" || attempts != 0 {
@@ -137,6 +147,7 @@ func TestDispatcherRetriesThenDead(t *testing.T) {
 	})
 
 	for i := 0; i < 3; i++ {
+		_, _ = pool.Exec(t.Context(), `UPDATE domain_events SET next_attempt_at=CURRENT_TIMESTAMP`)
 		if _, err := d.Drain(context.Background()); err != nil {
 			t.Fatalf("Drain #%d: %v", i+1, err)
 		}
@@ -214,14 +225,15 @@ func TestDispatcherListenNotifyEndToEnd(t *testing.T) {
 			t.Fatal("event was not published via NOTIFY within 5s")
 		default:
 		}
-		if len(pub.jobs) > 0 {
+		status, _ := eventStatus(t, pool, "order-notify")
+		if len(pub.snapshot()) > 0 && status == "PUBLISHED" {
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
 
-	if len(pub.jobs) != 1 || pub.jobs[0].taskType != queue.TaskPaymentInit {
-		t.Fatalf("published jobs = %+v, want exactly one TaskPaymentInit", pub.jobs)
+	if len(pub.snapshot()) != 1 || pub.snapshot()[0].taskType != queue.TaskPaymentInit {
+		t.Fatalf("published jobs = %+v, want exactly one TaskPaymentInit", pub.snapshot())
 	}
 	status, _ := eventStatus(t, pool, "order-notify")
 	if status != "PUBLISHED" {

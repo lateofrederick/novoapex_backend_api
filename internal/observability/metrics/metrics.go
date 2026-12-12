@@ -8,7 +8,6 @@ package metrics
 
 import (
 	"net/http"
-	"sort"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/collectors"
@@ -31,18 +30,4 @@ func newRegistry() *prometheus.Registry {
 // Handler serves the registry in the Prometheus text format.
 func Handler() http.Handler {
 	return promhttp.HandlerFor(Registry, promhttp.HandlerOpts{})
-}
-
-// FamilyNames lists the metric families currently exposed, sorted.
-func FamilyNames() ([]string, error) {
-	mfs, err := Registry.Gather()
-	if err != nil {
-		return nil, err
-	}
-	names := make([]string, 0, len(mfs))
-	for _, mf := range mfs {
-		names = append(names, mf.GetName())
-	}
-	sort.Strings(names)
-	return names, nil
 }

@@ -18,8 +18,14 @@ import (
 
 // Event types emitted by the checkout pipeline.
 const (
-	TypeOrderCreated   = "order.created"
-	TypeOrderCancelled = "order.cancelled"
+	TypeOrderCreated                  = "order.created"
+	TypeOrderCancelled                = "order.cancelled"
+	TypeWhatsAppWebhookReceived       = "webhook.whatsapp.received"
+	TypePaymentWebhookReceived        = "webhook.payment.received"
+	TypeConversationCRMRequested      = "conversation.crm.requested"
+	TypeConversationCheckoutRequested = "conversation.checkout.requested"
+	TypeConversationOutboundRequested = "conversation.outbound.requested"
+	TypeConversationPushRequested     = "conversation.push.requested"
 )
 
 // AggregateTypeOrder identifies the aggregate (the order) for order lifecycle
@@ -66,10 +72,10 @@ func Insert(ctx context.Context, tx pgx.Tx, e Event) (bool, error) {
 		return false, fmt.Errorf("events: marshal %s payload: %w", e.Type, err)
 	}
 	tag, err := tx.Exec(ctx, `
-		INSERT INTO domain_events (id, aggregate_type, aggregate_id, event_type, payload)
-		VALUES ($1, $2, $3, $4, $5)
+		INSERT INTO domain_events (id, aggregate_type, aggregate_id, event_type, payload, payload_bytes)
+		VALUES ($1, $2, $3, $4, $5, $6)
 		ON CONFLICT (aggregate_type, aggregate_id, event_type) DO NOTHING`,
-		uuid.NewString(), e.AggregateType, e.AggregateID, e.Type, payload)
+		uuid.NewString(), e.AggregateType, e.AggregateID, e.Type, payload, payload)
 	if err != nil {
 		return false, fmt.Errorf("events: insert %s for %s/%s: %w", e.Type, e.AggregateType, e.AggregateID, err)
 	}

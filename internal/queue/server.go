@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/hibiken/asynq"
+	"github.com/novoapex/novoapex-backend-api/internal/observability/metrics"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -76,6 +77,8 @@ func QueueOf(taskType string) string {
 
 // ServerConfig configures NewServer.
 type ServerConfig struct {
+	// Queues optionally restricts this runtime to a capacity class.
+	Queues    []string
 	RedisAddr string
 	RedisPass string
 	RedisTLS  bool
@@ -146,15 +149,23 @@ func NewServer(cfg ServerConfig) *Server {
 		concurrency = DefaultConcurrency
 	}
 
+	weights := queueWeights(merged)
+	if len(cfg.Queues) > 0 {
+		weights = make(map[string]int, len(cfg.Queues))
+		for _, name := range cfg.Queues {
+			weights[name] = 1
+		}
+	}
 	aCfg := asynq.Config{
 		Concurrency:     concurrency,
-		Queues:          queueWeights(merged),
+		Queues:          weights,
 		ShutdownTimeout: graceful,
 		// asynq forwards due scheduled/retry tasks on a poll (default 5s), which
 		// would stretch the 3s orchestrator debounce to 3–8s. BullMQ promotes
 		// delayed jobs at their due time; a 1s poll keeps replies close to that.
 		DelayedTaskCheckInterval: time.Second,
 		RetryDelayFunc:           retryDelay(merged),
+		IsFailure:                func(err error) bool { var limited *RateLimitedError; return !errors.As(err, &limited) },
 		ErrorHandler:             asynq.ErrorHandlerFunc(handleProcessingError(log)),
 		Logger:                   asynqLogger{log: log},
 	}
@@ -200,7 +211,11 @@ func (s *Server) Register(taskType string, h Handler) {
 		wrapped = s.middleware(taskType, wrapped)
 	}
 	s.mux.HandleFunc(taskType, func(ctx context.Context, t *asynq.Task) error {
-		return wrapped(context.WithValue(ctx, taskTypeKey{}, t.Type()), t.Payload())
+		finish := metrics.TaskStarted(queueName)
+		err := wrapped(context.WithValue(ctx, taskTypeKey{}, t.Type()), t.Payload())
+		var limited *RateLimitedError
+		finish(err != nil && !errors.As(err, &limited))
+		return err
 	})
 }
 
@@ -269,6 +284,10 @@ func retryDelay(policies map[string]QueuePolicy) asynq.RetryDelayFunc {
 // escalates to FATAL + Sentry exactly once when retries are exhausted (T6.5).
 func handleProcessingError(log *slog.Logger) func(ctx context.Context, t *asynq.Task, err error) {
 	return func(ctx context.Context, t *asynq.Task, err error) {
+		var limited *RateLimitedError
+		if errors.As(err, &limited) {
+			return
+		}
 		retried, _ := asynq.GetRetryCount(ctx)
 		maxRetry, _ := asynq.GetMaxRetry(ctx)
 		ReportFailure(log, FailureInfo{

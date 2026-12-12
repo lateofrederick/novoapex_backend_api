@@ -29,15 +29,6 @@ func NewClient(redisAddr, redisPass string) *AsynqClient {
 	}
 }
 
-// NewClientWithLogger is NewClient with an explicit logger.
-func NewClientWithLogger(redisAddr, redisPass string, log *slog.Logger) *AsynqClient {
-	c := NewClient(redisAddr, redisPass)
-	if log != nil {
-		c.log = log
-	}
-	return c
-}
-
 // ClientConfig configures NewClientWithConfig.
 type ClientConfig struct {
 	RedisAddr string
