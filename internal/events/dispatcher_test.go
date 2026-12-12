@@ -147,7 +147,7 @@ func TestDispatcherRetriesThenDead(t *testing.T) {
 	})
 
 	for i := 0; i < 3; i++ {
-		_, _ = pool.Exec(t.Context(), `UPDATE domain_events SET next_attempt_at=CURRENT_TIMESTAMP`)
+		_, _ = pool.Exec(t.Context(), `UPDATE domain_events SET next_attempt_at=CURRENT_TIMESTAMP - interval '1 second'`)
 		if _, err := d.Drain(context.Background()); err != nil {
 			t.Fatalf("Drain #%d: %v", i+1, err)
 		}
