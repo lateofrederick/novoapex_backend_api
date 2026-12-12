@@ -3,6 +3,7 @@ package harness
 import (
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -14,7 +15,7 @@ func TestGoldenCreatesThenMatches(t *testing.T) {
 
 	payload := []byte(`{"amount": 19.99, "currency": "GHS", "items": ["a", "b"]}`)
 
-	assertGoldenAt(t, path, payload)
+	writeGolden(path, normalizeJSON(t, payload))
 
 	if _, err := os.Stat(path); err != nil {
 		t.Fatalf("golden file not created: %v", err)
@@ -27,7 +28,7 @@ func TestGoldenKeyOrderInsensitive(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "reordered.json")
 
-	assertGoldenAt(t, path, []byte(`{"amount": 19.99, "currency": "GHS"}`))
+	writeGolden(path, normalizeJSON(t, []byte(`{"amount": 19.99, "currency": "GHS"}`)))
 	assertGoldenAt(t, path, []byte(`{"currency": "GHS", "amount": 19.99}`))
 }
 
@@ -35,7 +36,7 @@ func TestGoldenArrayOrderSensitive(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "ordered.json")
 
-	assertGoldenAt(t, path, []byte(`{"ids": [1, 2]}`))
+	writeGolden(path, normalizeJSON(t, []byte(`{"ids": [1, 2]}`)))
 
 	reordered := []byte(`{"ids": [2, 1]}`)
 	got := normalizeJSON(t, reordered)
@@ -53,7 +54,7 @@ func TestGoldenScalarMismatchDetected(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "scalar.json")
 
-	assertGoldenAt(t, path, []byte(`{"total": 100}`))
+	writeGolden(path, normalizeJSON(t, []byte(`{"total": 100}`)))
 
 	got := normalizeJSON(t, []byte(`{"total": 200}`))
 	rawWant, err := os.ReadFile(path)
@@ -83,7 +84,7 @@ func TestGoldenUpdateModeRewrites(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "updatable.json")
 
-	assertGoldenAt(t, path, []byte(`{"v": 1}`))
+	writeGolden(path, normalizeJSON(t, []byte(`{"v": 1}`)))
 
 	t.Setenv(updateGoldenEnv, "true")
 	assertGoldenAt(t, path, []byte(`{"v": 2}`))
@@ -100,4 +101,21 @@ func TestGoldenUpdateModeRewrites(t *testing.T) {
 
 func jsonUnmarshal(b []byte, v any) error {
 	return json.Unmarshal(b, v)
+}
+
+func TestGoldenMissingFixtureFailsWithoutCreatingExpectation(t *testing.T) {
+	if path := os.Getenv("NOVOAPEX_MISSING_GOLDEN_CHILD"); path != "" {
+		assertGoldenAt(t, path, []byte(`{"unsafe_output":true}`))
+		return
+	}
+	path := filepath.Join(t.TempDir(), "missing.json")
+	cmd := exec.Command(os.Args[0], "-test.run=^TestGoldenMissingFixtureFailsWithoutCreatingExpectation$")
+	cmd.Env = append(os.Environ(), "NOVOAPEX_MISSING_GOLDEN_CHILD="+path, "UPDATE_GOLDEN=")
+	output, err := cmd.CombinedOutput()
+	if err == nil || !strings.Contains(string(output), "missing golden") {
+		t.Fatalf("missing fixture did not fail explicitly: %v %s", err, output)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("missing expectation was created: %v", err)
+	}
 }

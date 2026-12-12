@@ -33,8 +33,7 @@ func assertGoldenAt(t *testing.T, path string, actual []byte) {
 
 	rawWant, err := os.ReadFile(path)
 	if os.IsNotExist(err) {
-		writeGolden(path, got)
-		t.Logf("golden created: %s", path)
+		t.Fatalf("missing golden %s; create it explicitly with UPDATE_GOLDEN=true",path)
 		return
 	}
 	if err != nil {

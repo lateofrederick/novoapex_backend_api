@@ -339,7 +339,12 @@ func (m *providerMock) responses(w http.ResponseWriter, r *http.Request) {
 		out["send_product_image_ids"] = []string{shea}
 		out["referenced_product_ids"] = []string{shea}
 		crm["detected_preferences"] = []string{"skin care"}
-	case strings.Contains(text, "confirm"):
+	case strings.Contains(text, "stage-order"):
+        out["intent"] = "checkout_request"
+        out["reply_text"] = "Two Shea Butters total GHS90. Shall I place the order?"
+        crm["detected_items"] = []any{map[string]any{"product_id":shea,"quantity":2}}
+        crm["fulfillment_choice"] = "delivery"
+    case strings.Contains(text, "confirm"):
 		out["intent"] = "checkout_request"
 		out["reply_text"] = "Your order is confirmed! A secure payment link is on its way."
 		out["referenced_product_ids"] = []string{shea}

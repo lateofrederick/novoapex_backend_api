@@ -1,25 +1,54 @@
 name: ci
-
 on:
   push:
     branches: [main]
   pull_request:
-
 jobs:
-  build:
+  verify:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-      - name: Build
-        run: go build ./...
-      - name: Vet
-        run: go vet ./...
-      - name: Test
-        run: go test ./...
-      - name: Lint
-        uses: golangci/golangci-lint-action@v6
+      - run: go build ./...
+      - run: go vet ./...
+      - name: Race and integration tests
+        run: go test -race -coverprofile=coverage.out ./...
+      - name: Core coverage floors
+        run: go run ./scripts/coverage -profile coverage.out
+      - uses: actions/upload-artifact@v4
+        if: always()
         with:
-          version: latest
+          name: coverage
+          path: coverage.out
+      - uses: golangci/golangci-lint-action@v8
+        with:
+          version: v2.13.1
+      - name: Vulnerability check
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./cmd/...
+  e2e:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg15
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 55432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 56379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: go run ./scripts/e2e -redis-pass ''

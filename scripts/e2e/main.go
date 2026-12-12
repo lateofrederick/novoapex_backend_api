@@ -108,7 +108,7 @@ func main() {
 	port := freePort()
 	r.api = "http://127.0.0.1:" + strconv.Itoa(port)
 	api := startService(bin["api"], append(env, "PORT="+strconv.Itoa(port)), filepath.Join(*logDir, "api.log"))
-	worker := startService(bin["worker"], append(env, "WORKER_CONCURRENCY=8"), filepath.Join(*logDir, "worker.log"))
+	worker := startService(bin["worker"], append(env, "WORKER_CONCURRENCY=8", "WORKER_METRICS_ADDR=127.0.0.1:0"), filepath.Join(*logDir, "worker.log"))
 	defer func() {
 		_ = api.Process.Kill()
 		_ = worker.Process.Kill()
@@ -278,6 +278,10 @@ func (r *runner) scenario() {
 	r.check("three rapid messages collapse into one LLM run", r.mock.callCount("llm") == llmBefore+1, r.mock.callCount("llm")-llmBefore)
 
 	r.section("Conversation: order confirmation → invoice")
+	r.sendText("wamid.stage", customerPhone, "stage-order 2 shea butter for delivery")
+	r.check("cart staged before a separate confirmation", r.waitFor(25*time.Second, func() bool {
+		return r.scalar(`SELECT count(*) FROM order_intents WHERE customer_id IN (SELECT id FROM customers WHERE business_id=$1 AND phone=$2) AND status='AWAITING_CONFIRMATION'`, businessID, customerPhone) == "1"
+	}))
 	sentBefore := len(r.mock.messagesTo(customerPhone))
 	r.sendText("wamid.c2", customerPhone, "Yes, confirm 2 please. I'm Ama, deliver to East Legon")
 	var orderID string

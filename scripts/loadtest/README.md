@@ -19,6 +19,8 @@ go run ./scripts/loadtest -n 20000 -c 50 -target http://127.0.0.1:3977/health/li
 | `-target`  | `http://127.0.0.1:3977/health/live` | Absolute http(s) URL                      |
 | `-method`  | `GET`                              | HTTP method                               |
 | `-timeout` | `10s`                              | Per-request timeout                       |
+| `-max-error-rate` | `0` | Maximum fraction of transport/non-2xx failures |
+| `-max-p95` | `0` | Optional p95 latency ceiling (e.g. `500ms`) |
 | `-warmup`  | `100`                              | Warmup requests discarded before measuring |
 
 ## Method
@@ -31,8 +33,8 @@ go run ./scripts/loadtest -n 20000 -c 50 -target http://127.0.0.1:3977/health/li
   `-n` / wall-clock of the measured phase (warmup excluded).
 - Transport failures are counted as `failed` and excluded from latency
   stats; non-2xx responses are valid results counted under their status.
-- Exit code is non-zero only if every request failed (server unreachable)
-  or arguments/URL are invalid.
+- Exit is nonzero if the error-rate or p95 budget is exceeded, every request fails,
+  or arguments are invalid. HTTP 500 responses therefore fail the default run.
 
 ## Baseline runs
 

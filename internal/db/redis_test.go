@@ -34,11 +34,11 @@ func dlr_dockerUp(t *testing.T) {
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://localhost/_ping", nil)
 	if err != nil {
-		t.Skipf("docker ping request: %v", err)
+		t.Fatalf("docker ping request: %v", err)
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		t.Skipf("docker daemon unavailable at %s: %v", path, err)
+		t.Fatalf("docker daemon unavailable at %s: %v", path, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 }

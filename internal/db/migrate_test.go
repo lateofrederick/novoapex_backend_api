@@ -35,7 +35,7 @@ func TestMigrate_FreshIdempotentConcurrentAndGuarded(t *testing.T) {
 	ctx := t.Context()
 	h, err := harness.Start(ctx)
 	if err != nil {
-		t.Skipf("docker harness unavailable: %v", err)
+		t.Fatalf("docker harness unavailable: %v", err)
 	}
 	t.Cleanup(func() { h.Terminate(context.Background()) })
 

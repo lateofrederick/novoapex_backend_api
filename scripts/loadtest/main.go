@@ -24,9 +24,14 @@ func main() {
 	target := flag.String("target", "http://127.0.0.1:3977/health/live", "target URL")
 	method := flag.String("method", http.MethodGet, "HTTP method")
 	timeout := flag.Duration("timeout", 10*time.Second, "per-request timeout")
+	maxErrorRate := flag.Float64("max-error-rate", 0, "maximum fraction of non-2xx or transport failures")
+	maxP95 := flag.Duration("max-p95", 0, "maximum p95 latency; 0 disables latency gate")
 	warmup := flag.Int("warmup", 100, "warmup requests discarded before measuring (0 disables)")
 	flag.Parse()
 
+	if *maxErrorRate < 0 || *maxErrorRate > 1 {
+		fatal("-max-error-rate must be between 0 and 1")
+	}
 	if *n <= 0 {
 		fatal("-n must be > 0")
 	}
@@ -124,6 +129,12 @@ func main() {
 	sort.Ints(codes)
 	for _, code := range codes {
 		fmt.Printf("status %-11d %d\n", code, statusCounts[code])
+	}
+	if float64(totalFailures+nonOK)/float64(*n) > *maxErrorRate {
+		fatal("error rate exceeded -max-error-rate")
+	}
+	if *maxP95 > 0 && len(allDurations) > 0 && percentile(allDurations, 95) > *maxP95 {
+		fatal("latency exceeded -max-p95")
 	}
 	if totalFailures == *n {
 		fatal("every request failed; is the server running?")
