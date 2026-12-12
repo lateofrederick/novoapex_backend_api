@@ -229,7 +229,7 @@ func authRequestOTP(deps AuthDeps, svc *authService) http.HandlerFunc {
 			}
 		case "email":
 			if deps.Mailer == nil {
-				err = errors.New("Email OTP delivery is not configured")
+				err = errors.New("email OTP delivery is not configured")
 			} else {
 				err = deps.Mailer.SendOtpEmail(dto.Email, code)
 			}
