@@ -39,7 +39,7 @@ func TestExampleProcessorLogsEveryJobOnTheQueue(t *testing.T) {
 	defer cancel()
 	h, err := harness.Start(ctx)
 	if err != nil {
-		t.Skipf("docker harness unavailable: %v", err)
+		t.Fatalf("docker harness unavailable: %v", err)
 	}
 	t.Cleanup(func() { h.Terminate(context.Background()) })
 

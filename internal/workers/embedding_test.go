@@ -224,7 +224,7 @@ func startQueueHarness(t *testing.T) *harness.Harness {
 	t.Helper()
 	h, err := harness.Start(context.Background())
 	if err != nil {
-		t.Skipf("docker unavailable for queue harness: %v", err)
+		t.Fatalf("docker unavailable for queue harness: %v", err)
 	}
 	t.Cleanup(func() { h.Terminate(context.Background()) })
 	if err := harness.ApplyBaselineSchema(context.Background(), h.PostgresDSN); err != nil {

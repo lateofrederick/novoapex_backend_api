@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/hibiken/asynq"
 
@@ -28,7 +29,11 @@ func RegisterOutbound(reg queue.Registrar, deps OutboundDeps) {
 		if err := json.Unmarshal(payload, &job); err != nil || job.OutboundMessageID == "" {
 			return fmt.Errorf("outbound: decode job payload: %w", errors.Join(err, asynq.SkipRetry))
 		}
-		return HandleOutboundSend(ctx, deps, job.OutboundMessageID, isFinalAttempt(ctx))
+		err := HandleOutboundSend(ctx, deps, job.OutboundMessageID, isFinalAttempt(ctx))
+		if errors.Is(err, outbound.ErrBusy) {
+			return &queue.RateLimitedError{Queue: queue.QOutbound, RetryIn: time.Second}
+		}
+		return err
 	})
 }
 

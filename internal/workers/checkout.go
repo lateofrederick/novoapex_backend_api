@@ -31,6 +31,7 @@ import (
 // CheckoutJob is the queue payload for order creation: the order-relevant
 // subset of a confirmed turn, decoupled from the CRM enrichment signal.
 type CheckoutJob struct {
+	Generation        int64          `json:"generation"`
 	BusinessID        string         `json:"businessId"`
 	CustomerID        string         `json:"customerId"`
 	ConversationID    string         `json:"conversationId"`
@@ -73,6 +74,35 @@ func RegisterCheckout(reg queue.Registrar, deps CheckoutDeps) {
 // rejection (not in CHECKOUT, duplicate, insufficient stock) returns nil so
 // the job does not retry.
 func HandleCheckout(ctx context.Context, deps CheckoutDeps, job CheckoutJob) error {
+	if job.OrderIntentID == nil || *job.OrderIntentID == "" {
+		slog.Warn("Checkout rejected: confirmed intent required", "conversationId", job.ConversationID)
+		return nil
+	}
+	var stagedItems []byte
+	var stagedSource *string
+	var fulfillment string
+	var stagedLocation *string
+	err := deps.Pool.QueryRow(ctx, `SELECT items,source_message_id,fulfillment_type::text,location_id FROM order_intents WHERE id=$1 AND business_id=$2 AND customer_id=$3 AND conversation_id=$4 AND status='CONFIRMED' AND expires_at>CURRENT_TIMESTAMP`, *job.OrderIntentID, job.BusinessID, job.CustomerID, job.ConversationID).Scan(&stagedItems, &stagedSource, &fulfillment, &stagedLocation)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if job.SourceMessageID == "" || stagedSource == nil || *stagedSource == job.SourceMessageID {
+		return nil
+	}
+	if err := json.Unmarshal(stagedItems, &job.DetectedItems); err != nil {
+		return fmt.Errorf("checkout: invalid staged items: %w", err)
+	}
+	if fulfillment == "PICKUP" {
+		v := "pickup"
+		job.FulfillmentChoice = &v
+	} else {
+		v := "delivery"
+		job.FulfillmentChoice = &v
+	}
+	job.PickupLocationID = stagedLocation
 	if len(job.DetectedItems) == 0 {
 		slog.Warn("Checkout job with no detected items — skipping", "conversationId", job.ConversationID)
 		return nil
@@ -123,6 +153,16 @@ func HandleCheckout(ctx context.Context, deps CheckoutDeps, job CheckoutJob) err
 	orderID := crmNewID()
 	txErr := pgx.BeginFunc(ctx, deps.Pool, func(tx pgx.Tx) error {
 		tq := gen.New(tx)
+		var generation int64
+		if err := tx.QueryRow(ctx, `SELECT processing_generation FROM conversations WHERE id=$1 AND business_id=$2 FOR UPDATE`, job.ConversationID, job.BusinessID).Scan(&generation); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return errCheckoutNotOrderable
+			}
+			return err
+		}
+		if generation != job.Generation {
+			return errCheckoutNotOrderable
+		}
 
 		ok, terr := domain.TransitionToTx(ctx, tx, job.ConversationID,
 			[]domain.ConversationState{domain.StateBrowsing, domain.StateCheckout, domain.StateSupport, domain.StateLead},
@@ -132,6 +172,13 @@ func HandleCheckout(ctx context.Context, deps CheckoutDeps, job CheckoutJob) err
 		}
 		if !ok {
 			return errCheckoutNotOrderable
+		}
+		var validIntent string
+		if err := tx.QueryRow(ctx, `SELECT id FROM order_intents WHERE id=$1 AND business_id=$2 AND customer_id=$3 AND conversation_id=$4 AND status='CONFIRMED' AND expires_at>CURRENT_TIMESTAMP AND items=$5::jsonb FOR UPDATE`, *job.OrderIntentID, job.BusinessID, job.CustomerID, job.ConversationID, stagedItems).Scan(&validIntent); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return errCheckoutNotOrderable
+			}
+			return err
 		}
 
 		if _, ierr := tq.InsertOrder(ctx, gen.InsertOrderParams{
@@ -148,13 +195,12 @@ func HandleCheckout(ctx context.Context, deps CheckoutDeps, job CheckoutJob) err
 			return ierr
 		}
 
-		if job.OrderIntentID != nil && *job.OrderIntentID != "" {
-			if _, cerr := tq.ConvertOrderIntent(ctx, gen.ConvertOrderIntentParams{
-				ID:      *job.OrderIntentID,
-				OrderID: crmText(orderID),
-			}); cerr != nil {
-				return fmt.Errorf("checkout: convert order intent %s: %w", *job.OrderIntentID, cerr)
-			}
+		converted, cerr := tx.Exec(ctx, `UPDATE order_intents SET status='CONVERTED',order_id=$2,updated_at=CURRENT_TIMESTAMP WHERE id=$1 AND status='CONFIRMED' AND expires_at>CURRENT_TIMESTAMP`, *job.OrderIntentID, orderID)
+		if cerr != nil {
+			return cerr
+		}
+		if converted.RowsAffected() != 1 {
+			return errCheckoutNotOrderable
 		}
 
 		items := make([]checkoutOrderItemRow, len(resolved))

@@ -14,6 +14,7 @@ import (
 	"github.com/hibiken/asynq"
 
 	"github.com/novoapex/novoapex-backend-api/internal/harness"
+	"github.com/novoapex/novoapex-backend-api/internal/outbound"
 	"github.com/novoapex/novoapex-backend-api/internal/queue"
 )
 
@@ -172,8 +173,15 @@ func TestOutbound_SendsByTypeAndRecordsOutcome(t *testing.T) {
 		wg.Wait()
 		close(errs)
 		for err := range errs {
-			if err != nil {
+			if err != nil && !errors.Is(err, outbound.ErrBusy) {
 				t.Fatalf("HandleOutboundSend: %v", err)
+			}
+		}
+		// The broker reschedules busy claims; simulate that recovery after
+		// concurrent tasks have released their leases.
+		for _, id := range ids {
+			if err := HandleOutboundSend(context.Background(), OutboundDeps{Pool: s.pool, WA: wa}, id, true); err != nil {
+				t.Fatal(err)
 			}
 		}
 		got := wa.snapshot()
@@ -242,7 +250,7 @@ func TestWebhookProcessing_PersistsInboundAndDebouncesOrchestrator(t *testing.T)
 		if c.Queue != queue.QOrchestrator || c.TaskType != queue.TaskOrchestratorDebounce {
 			t.Errorf("target = %s/%s", c.Queue, c.TaskType)
 		}
-		if c.Opts == nil || c.Opts.TaskID != OrchestratorDebounceTaskID(recipient, sender) || c.Opts.ProcessIn != OrchestratorDebounceDelay {
+		if c.Opts == nil || !strings.HasPrefix(c.Opts.TaskID, OrchestratorDebounceTaskID(recipient, sender)+":") || c.Opts.ProcessIn != OrchestratorDebounceDelay {
 			t.Errorf("debounce opts = %+v", c.Opts)
 		}
 		var oj OrchestratorJob

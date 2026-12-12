@@ -39,6 +39,7 @@ import (
 
 	"github.com/novoapex/novoapex-backend-api/internal/db/gen"
 	"github.com/novoapex/novoapex-backend-api/internal/domain"
+	"github.com/novoapex/novoapex-backend-api/internal/events"
 	"github.com/novoapex/novoapex-backend-api/internal/orchestrator"
 	"github.com/novoapex/novoapex-backend-api/internal/queue"
 )
@@ -50,9 +51,8 @@ const (
 
 	orch24hWindow            = 24 * time.Hour
 	orchSessionInactivityGap = 2 * time.Hour
-	orchMaxAudioBytes        = 10 * 1024 * 1024 // :408
-	orchConfidenceFloor = 0.7              // :539
-	orchHistoryPerSide  = 10               // :481/:487
+	orchConfidenceFloor      = 0.7 // :539
+	orchHistoryPerSide       = 10  // :481/:487
 
 	orchKeywordReason   = "KEYWORD_MATCH"           // :461
 	orchLowConfReason   = "LOW_CONFIDENCE"          // :543
@@ -88,11 +88,20 @@ type MediaProcessor interface {
 
 // OrchestratorDeps carries everything one debounced turn touches.
 type OrchestratorDeps struct {
+	db gen.DBTX
+
 	Pool      *pgxpool.Pool
 	Publisher queue.Publisher
 	LLM       orchestrator.LLMClient
 	Catalog   CatalogFunc // nil ⇒ empty catalog context (retrieval-failure path)
 	Media     MediaProcessor
+}
+
+func (d OrchestratorDeps) database() gen.DBTX {
+	if d.db != nil {
+		return d.db
+	}
+	return d.Pool
 }
 
 // OrchestratorJob mirrors OrchestratorJobData (orchestrator.processor.ts:10-13);
@@ -115,9 +124,16 @@ func OrchestratorDebounceTaskID(recipientPhone, senderPhone string) string {
 // carries the 3 s delay. A duplicate TaskID is silently dropped by the queue
 // client (client.go ErrTaskIDConflict swallow) — drop-newest, exactly like
 // BullMQ's duplicate-jobId rejection while the old job is pending/active.
+func orchJobIdentity(job OrchestratorJob) string {
+	if job.MessageID != "" {
+		return job.MessageID
+	}
+	return uuid.NewString()
+}
+
 func PublishOrchestratorDebounce(ctx context.Context, pub queue.Publisher, job OrchestratorJob) error {
 	return pub.Enqueue(ctx, queue.QOrchestrator, queue.TaskOrchestratorDebounce, job, &queue.EnqueueOpts{
-		TaskID:    OrchestratorDebounceTaskID(job.RecipientPhone, job.SenderPhone),
+		TaskID:    OrchestratorDebounceTaskID(job.RecipientPhone, job.SenderPhone) + ":" + orchJobIdentity(job),
 		ProcessIn: OrchestratorDebounceDelay,
 	})
 }
@@ -131,9 +147,6 @@ func RegisterOrchestrator(reg queue.Registrar, deps OrchestratorDeps) {
 		if err := json.Unmarshal(payload, &job); err != nil {
 			return fmt.Errorf("orchestrator: decode job payload: %w", err)
 		}
-		// Mark BEFORE processing (processor.ts:29-32): anything persisted after
-		// this point arrived while we were busy.
-		mark, markErr := inboundMark(ctx, deps.Pool, job)
 		if err := HandleDebouncedConversation(ctx, deps, job); err != nil {
 			slog.Error("Orchestrator failed to handle debounced conversation",
 				"event", "orchestrator_job_failed",
@@ -145,29 +158,15 @@ func RegisterOrchestrator(reg queue.Registrar, deps OrchestratorDeps) {
 			// reserved and drop every later message from this customer.
 			return queue.Discard(err)
 		}
-		if markErr != nil {
-			slog.Warn("Failed to snapshot inbound messages before processing; skipping completion re-check (non-blocking)",
-				"event", "orchestrator_reenqueue_check_failed", "err", markErr)
-			return nil
-		}
-		return reenqueueIfNewerInbound(ctx, deps, job, mark)
+		return reenqueueIfNewerInbound(ctx, deps, job, 0)
 	})
 }
 
-// inboundMark counts the conversation's persisted inbound messages. Rows are
-// never deleted, so a higher count after the run means messages landed while
-// it was busy.
-//
-// The source compared created_at against the processor's wall clock; that
-// breaks whenever the worker and database clocks drift (spurious duplicate
-// runs, or silently missed messages), and misses rows committed late with an
-// earlier created_at. A count is immune to both.
-func inboundMark(ctx context.Context, pool *pgxpool.Pool, job OrchestratorJob) (int64, error) {
-	var n int64
-	err := pool.QueryRow(ctx,
-		`SELECT count(*) FROM inbound_messages WHERE sender_phone = $1 AND recipient_phone = $2`,
-		job.SenderPhone, job.RecipientPhone).Scan(&n)
-	return n, err
+func orchScheduleTurn(ctx context.Context, deps OrchestratorDeps, job OrchestratorJob) error {
+	if deps.Publisher == nil {
+		return errors.New("orchestrator: publisher required to recover turn")
+	}
+	return deps.Publisher.Enqueue(ctx, queue.QOrchestrator, queue.TaskOrchestratorDebounce, job, &queue.EnqueueOpts{TaskID: OrchestratorDebounceTaskID(job.RecipientPhone, job.SenderPhone) + ":" + uuid.NewString(), ProcessIn: OrchestratorDebounceDelay})
 }
 
 // reenqueueIfNewerInbound ports reenqueueIfNewerMessages
@@ -175,19 +174,15 @@ func inboundMark(ctx context.Context, pool *pgxpool.Pool, job OrchestratorJob) (
 // scheduling one more pass under a FRESH timestamped task id when messages
 // landed during processing. Errors are swallowed non-fatally (:97-105).
 func reenqueueIfNewerInbound(ctx context.Context, deps OrchestratorDeps, job OrchestratorJob, mark int64) error {
-	current, err := inboundMark(ctx, deps.Pool, job)
-	newer := current > mark
+	var pending bool
+	err := deps.Pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM conversations c JOIN businesses b ON b.id=c.business_id WHERE c.customer_phone=$1 AND b.whatsapp_phone_number_id=$2 AND NOT c.is_escalated_to_human AND c.state!='ESCALATED' AND (c.inbound_version>c.processed_inbound_version OR EXISTS(SELECT 1 FROM inbound_messages i WHERE i.recipient_phone=$2 AND i.sender_phone=$1 AND i.conversation_id IS NULL)))`, job.SenderPhone, job.RecipientPhone).Scan(&pending)
 	if err != nil {
-		slog.Warn("Failed to re-check for messages arriving during processing (non-blocking)",
-			"event", "orchestrator_reenqueue_check_failed",
-			"recipientPhone", job.RecipientPhone,
-			"senderPhone", job.SenderPhone,
-			"err", err)
+		return err
+	}
+	if !pending {
 		return nil
 	}
-	if !newer {
-		return nil
-	}
+
 	err = deps.Publisher.Enqueue(ctx, queue.QOrchestrator, queue.TaskOrchestratorDebounce, job, &queue.EnqueueOpts{
 		// Fresh jobId required (:59-61) — the fixed key still points at this
 		// active run, so reusing it would recreate the very drop we close.
@@ -217,6 +212,9 @@ type orchContext struct {
 	conversationID string
 	state          domain.ConversationState
 	escalated      bool
+	token          string
+	generation     int64
+	inboundVersion int64
 
 	// Stealth-CRM personalisation context (Node buildCustomerContext port).
 	customerName        string
@@ -232,6 +230,43 @@ func HandleDebouncedConversation(ctx context.Context, deps OrchestratorDeps, job
 		return err // unknown recipientPhone → warn+ignore (:331-334)
 	}
 
+	token := uuid.NewString()
+	err = deps.Pool.QueryRow(ctx, `UPDATE conversations SET processing_token=$2,
+ processing_expires_at=CURRENT_TIMESTAMP + interval '2 minutes'
+ WHERE id=$1 AND (processing_token IS NULL OR processing_expires_at < CURRENT_TIMESTAMP)
+ RETURNING processing_generation,inbound_version`, oc.conversationID, token).Scan(&oc.generation, &oc.inboundVersion)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return orchScheduleTurn(ctx, deps, job)
+	}
+	if err != nil {
+		return err
+	}
+	oc.token = token
+	defer func() {
+		_, _ = deps.Pool.Exec(context.WithoutCancel(ctx), `UPDATE conversations SET processing_token=NULL,processing_expires_at=NULL WHERE id=$1 AND processing_token=$2`, oc.conversationID, token)
+	}()
+	var processed int64
+	if err := deps.Pool.QueryRow(ctx, `SELECT processed_inbound_version FROM conversations WHERE id=$1`, oc.conversationID).Scan(&processed); err != nil {
+		return err
+	}
+	if processed >= oc.inboundVersion {
+		return nil
+	}
+	// Keep the lease alive without pinning a pool connection across provider calls.
+	heartbeatCtx, stopHeartbeat := context.WithCancel(ctx)
+	defer stopHeartbeat()
+	go func() {
+		ticker := time.NewTicker(20 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-heartbeatCtx.Done():
+				return
+			case <-ticker.C:
+				_, _ = deps.Pool.Exec(heartbeatCtx, `UPDATE conversations SET processing_expires_at=CURRENT_TIMESTAMP + interval '2 minutes' WHERE id=$1 AND processing_token=$2`, oc.conversationID, token)
+			}
+		}
+	}()
 	latest, err := orchLatestMessage(ctx, deps.Pool, oc.conversationID)
 	if err != nil {
 		return err
@@ -252,7 +287,13 @@ func HandleDebouncedConversation(ctx context.Context, deps OrchestratorDeps, job
 		return err
 	}
 
-	return orchGenerateAndHandleLlmResponse(ctx, deps, oc, latest, textContent, imageURL, history)
+	err = orchGenerateAndHandleLlmResponse(ctx, deps, oc, latest, textContent, imageURL, history)
+	if err != nil {
+		if scheduleErr := orchScheduleTurn(ctx, deps, job); scheduleErr != nil {
+			return errors.Join(err, scheduleErr)
+		}
+	}
+	return err
 }
 
 // orchResolveConversationContext ports resolveConversationContext
@@ -437,7 +478,7 @@ func orchProcessMediaPayload(ctx context.Context, deps OrchestratorDeps, convers
 	}
 
 	buffer, dlErr := deps.Media.Download(ctx, mediaID)
-	if dlErr == nil && mediaType == "audio" && len(buffer) > orchMaxAudioBytes { // :408-421
+	if dlErr == nil && mediaType == "audio" && orchestrator.ShouldEscalateAudio(len(buffer)) { // :408-421
 		slog.Info("Audio voice note too long. Escalating...", "conversationId", conversationID)
 		return escalateBranch(orchAudioLongReason, orchAudioLongMsg)
 	}
@@ -564,7 +605,7 @@ func orchFetchConversationHistory(ctx context.Context, pool *pgxpool.Pool, conve
 
 	outRows, err := pool.Query(ctx,
 		`SELECT COALESCE(text_content,''), created_at FROM outbound_messages
-		 WHERE conversation_id = $1 AND created_at > $2
+		 WHERE conversation_id = $1 AND status = 'sent' AND created_at > $2
 		   AND text_content NOT LIKE '✅ Payment of % received%'
 		   AND text_content NOT LIKE '%Tap the link below to pay securely%'
 		   AND template_name IS NULL
@@ -853,6 +894,31 @@ func orchGenerateAndHandleLlmResponse(ctx context.Context, deps OrchestratorDeps
 	if err != nil {
 		return fmt.Errorf("orchestrator: llm generate: %w", err)
 	}
+	return pgx.BeginFunc(ctx, deps.Pool, func(tx pgx.Tx) error {
+		var generation, version int64
+		var escalated bool
+		var state string
+		var token *string
+		if err := tx.QueryRow(ctx, `SELECT processing_generation,inbound_version,is_escalated_to_human,state,processing_token FROM conversations WHERE id=$1 FOR UPDATE`, oc.conversationID).Scan(&generation, &version, &escalated, &state, &token); err != nil {
+			return err
+		}
+		if escalated || state == "ESCALATED" {
+			return nil
+		}
+		if oc.token != "" && (token == nil || *token != oc.token || generation != oc.generation || version != oc.inboundVersion || state != string(oc.state)) {
+			return errors.New("orchestrator: stale conversation turn")
+		}
+		deps.db = tx
+		deps.Publisher = orchEventPublisher{tx: tx, turnID: oc.token}
+		if err := orchCommitResponse(ctx, deps, tx, oc, latest, resp, alreadyShown); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `UPDATE conversations SET processed_inbound_version=$2 WHERE id=$1`, oc.conversationID, version)
+		return err
+	})
+}
+
+func orchCommitResponse(ctx context.Context, deps OrchestratorDeps, tx pgx.Tx, oc orchContext, latest *orchLatest, resp orchestrator.LlmResponse, alreadyShown map[string]string) error {
 	slog.Info("LLM decision",
 		"intent", resp.Intent,
 		"internal_confidence", resp.InternalConfidence,
@@ -863,7 +929,7 @@ func orchGenerateAndHandleLlmResponse(ctx context.Context, deps OrchestratorDeps
 	// no CRM emission.
 	if resp.InternalConfidence < orchConfidenceFloor {
 		slog.Info("Low confidence. Escalating...", "confidence", resp.InternalConfidence)
-		if err := orchSetEscalated(ctx, deps.Pool, oc.conversationID, orchLowConfReason); err != nil {
+		if err := orchSetEscalated(ctx, deps.database(), oc.conversationID, orchLowConfReason); err != nil {
 			return err
 		}
 		_ = EnqueuePush(ctx, deps.Publisher, PushJobPayload{
@@ -904,8 +970,8 @@ func orchGenerateAndHandleLlmResponse(ctx context.Context, deps OrchestratorDeps
 	current := oc.state
 	newState := domain.ConversationState("")
 	hasNew := false
-	switch {
-	case resp.Intent == "checkout_request": // (:597-601)
+	switch resp.Intent {
+	case "checkout_request": // (:597-601)
 		switch current {
 		case domain.StateLead, domain.StateBrowsing, domain.StateSupport:
 			newState, hasNew = domain.StateCheckout, true
@@ -914,19 +980,19 @@ func orchGenerateAndHandleLlmResponse(ctx context.Context, deps OrchestratorDeps
 			// before reaching CHECKOUT on a later turn.
 			newState, hasNew = domain.StateBrowsing, true
 		}
-	case resp.Intent == "product_inquiry" || resp.Intent == "image_match": // (:602-605)
+	case "product_inquiry", "image_match": // (:602-605)
 		switch current {
 		case domain.StateLead, domain.StateSupport, domain.StatePaid, domain.StateCancelled:
 			newState, hasNew = domain.StateBrowsing, true
 		}
-	case resp.Intent == "support_faq" || resp.Intent == "complaint": // (:606-610)
+	case "support_faq", "complaint": // (:606-610)
 		switch current {
 		case domain.StateLead, domain.StateBrowsing, domain.StateCheckout, domain.StatePaid, domain.StateCancelled:
 			newState, hasNew = domain.StateSupport, true
 		}
 	}
 	if hasNew && newState != current { // (:613-624) WITH SOURCE GUARDS
-		ok, err := domain.Transition(ctx, deps.Pool, oc.conversationID, current, newState)
+		ok, err := domain.TransitionTx(ctx, tx, oc.conversationID, current, newState)
 		if err != nil {
 			return err
 		}
@@ -955,7 +1021,7 @@ func orchGenerateAndHandleLlmResponse(ctx context.Context, deps OrchestratorDeps
 				"conversationId", oc.conversationID,
 				"currentState", oc.state)
 		} else {
-			q := gen.New(deps.Pool)
+			q := gen.New(deps.database())
 			var orderIntentID *string
 
 			// Check for an active order intent awaiting confirmation
@@ -966,39 +1032,19 @@ func orchGenerateAndHandleLlmResponse(ctx context.Context, deps OrchestratorDeps
 				slog.Error("Failed to check active order intent", "err", err, "conversationId", oc.conversationID)
 			}
 
-			// If no active intent was staged previously, stage one now if this was a valid pre-order state
 			if orderIntentID == nil {
-				intentID := uuid.NewString()
-				fulfillment := gen.FulfillmentTypeDELIVERY
-				if resp.CrmSignals.FulfillmentChoice != nil && *resp.CrmSignals.FulfillmentChoice == "pickup" {
-					fulfillment = gen.FulfillmentTypePICKUP
-				}
-				var locID pgtype.Text
-				if resp.CrmSignals.PickupLocationID != nil {
-					locID = pgtype.Text{String: *resp.CrmSignals.PickupLocationID, Valid: true}
-				}
-				itemsJSON, _ := json.Marshal(resp.CrmSignals.DetectedItems)
-				source := ""
-				if latest != nil {
-					source = latest.whatsappID
-				}
-				staged, serr := q.StageOrderIntent(ctx, gen.StageOrderIntentParams{
-					ID:              intentID,
-					BusinessID:      oc.businessID,
-					CustomerID:      oc.customerID,
-					ConversationID:  oc.conversationID,
-					TotalAmount:     decimal.Zero, // finalized by checkout resolution
-					Currency:        oc.currency,
-					FulfillmentType: fulfillment,
-					LocationID:      locID,
-					DeliveryAddress: pgtype.Text{},
-					Items:           itemsJSON,
-					SourceMessageID: crmText(source),
-					ExpiresAt:       pgtype.Timestamp{Time: time.Now().UTC().Add(15 * time.Minute), Valid: true},
-				})
-				if serr == nil {
-					orderIntentID = &staged.ID
-				}
+				slog.Warn("Ignoring confirmation without a previously staged intent", "conversationId", oc.conversationID)
+				return nil
+			}
+			if latest == nil || activeIntent.SourceMessageID.String == latest.whatsappID {
+				return nil
+			}
+			tag, cerr := deps.database().Exec(ctx, `UPDATE order_intents SET status='CONFIRMED',updated_at=CURRENT_TIMESTAMP WHERE id=$1 AND status='AWAITING_CONFIRMATION' AND expires_at>CURRENT_TIMESTAMP`, *orderIntentID)
+			if cerr != nil {
+				return cerr
+			}
+			if tag.RowsAffected() != 1 {
+				return nil
 			}
 
 			checkoutJob := orchCheckoutJob(oc, latest, resp)
@@ -1011,7 +1057,7 @@ func orchGenerateAndHandleLlmResponse(ctx context.Context, deps OrchestratorDeps
 		(oc.state == domain.StateBrowsing || oc.state == domain.StateCheckout || oc.state == domain.StateSupport || oc.state == domain.StateLead) {
 		// Staging turn: customer has items detected and bot is discussing or summarizing order details.
 		// Stage or update the order_intent with 15-minute expiry so subsequent confirmation is valid.
-		q := gen.New(deps.Pool)
+		q := gen.New(deps.database())
 		intentID := uuid.NewString()
 		fulfillment := gen.FulfillmentTypeDELIVERY
 		if resp.CrmSignals.FulfillmentChoice != nil && *resp.CrmSignals.FulfillmentChoice == "pickup" {
@@ -1066,4 +1112,61 @@ func attachImageToLastUserTurn(messages []orchestrator.ChatMessage, dataURL stri
 		}
 		return
 	}
+}
+
+// Jobs are committed with the turn, then the shared event dispatcher delivers them.
+type orchEventPublisher struct {
+	tx     pgx.Tx
+	turnID string
+}
+
+func (p orchEventPublisher) Enqueue(ctx context.Context, q, task string, payload any, _ *queue.EnqueueOpts) error {
+	eventType := ""
+	switch task {
+	case queue.TaskCRMProcess:
+		eventType = "conversation.crm.requested"
+	case queue.TaskCheckout:
+		eventType = "conversation.checkout.requested"
+	case queue.TaskOutboundSend:
+		eventType = "conversation.outbound.requested"
+	case queue.TaskPushSend:
+		eventType = "conversation.push.requested"
+	default:
+		return fmt.Errorf("orchestrator: unsupported durable task %s", task)
+	}
+	_, err := events.Insert(ctx, p.tx, events.Event{AggregateType: "conversation-turn", AggregateID: p.turnID + ":" + uuid.NewString(), Type: eventType, Payload: payload})
+	return err
+}
+
+// SweepConversationTurns recovers committed inbound turns after a worker crash
+// or publication outage. Processing leases and watermarks make duplicate tasks safe.
+func SweepConversationTurns(ctx context.Context, deps Deps) error {
+	rows, err := deps.Pool.Query(ctx, `SELECT b.whatsapp_phone_number_id,c.customer_phone,c.inbound_version FROM conversations c JOIN businesses b ON b.id=c.business_id WHERE c.processed_inbound_version<c.inbound_version AND NOT c.is_escalated_to_human AND c.state!='ESCALATED' AND (c.processing_token IS NULL OR c.processing_expires_at<CURRENT_TIMESTAMP) LIMIT 100`)
+	if err != nil {
+		return err
+	}
+	type pending struct {
+		recipient, sender string
+		version           int64
+	}
+	var jobs []pending
+	for rows.Next() {
+		var j pending
+		if err := rows.Scan(&j.recipient, &j.sender, &j.version); err != nil {
+			rows.Close()
+			return err
+		}
+		jobs = append(jobs, j)
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return err
+	}
+	for _, j := range jobs {
+		if err := deps.Publisher.Enqueue(ctx, queue.QOrchestrator, queue.TaskOrchestratorDebounce, OrchestratorJob{RecipientPhone: j.recipient, SenderPhone: j.sender}, &queue.EnqueueOpts{TaskID: fmt.Sprintf("recover:%s:%s:%d", j.recipient, j.sender, j.version), ProcessIn: OrchestratorDebounceDelay}); err != nil {
+			return err
+		}
+	}
+	return nil
 }

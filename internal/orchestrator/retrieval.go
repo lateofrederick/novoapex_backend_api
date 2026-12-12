@@ -101,6 +101,10 @@ func SemanticProductSearch(ctx context.Context, pool *pgxpool.Pool, oa *openai.C
 		return nil, err
 	}
 
+	return semanticProductSearchVector(ctx, pool, businessID, vector)
+}
+
+func semanticProductSearchVector(ctx context.Context, pool *pgxpool.Pool, businessID string, vector []float32) ([]ProductHit, error) {
 	rows, err := pool.Query(ctx, `
 		SELECT p.id, p.name, p.price, p.stock, p.description,
 		       EXISTS(SELECT 1 FROM product_images pi WHERE pi.product_id = p.id) AS has_image
@@ -125,6 +129,10 @@ func SearchFaqs(ctx context.Context, pool *pgxpool.Pool, oa *openai.Client, busi
 		return nil, err
 	}
 
+	return searchFaqsVector(ctx, pool, businessID, vector)
+}
+
+func searchFaqsVector(ctx context.Context, pool *pgxpool.Pool, businessID string, vector []float32) ([]FAQHit, error) {
 	rows, err := pool.Query(ctx, `
 		SELECT question, answer
 		FROM faqs

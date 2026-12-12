@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"strconv"
@@ -29,6 +30,7 @@ import (
 	"github.com/novoapex/novoapex-backend-api/internal/integrations/paystack"
 	"github.com/novoapex/novoapex-backend-api/internal/integrations/whatsapp"
 	"github.com/novoapex/novoapex-backend-api/internal/observability"
+	"github.com/novoapex/novoapex-backend-api/internal/observability/metrics"
 	"github.com/novoapex/novoapex-backend-api/internal/orchestrator"
 	"github.com/novoapex/novoapex-backend-api/internal/queue"
 	"github.com/novoapex/novoapex-backend-api/internal/workers"
@@ -72,6 +74,21 @@ func main() {
 		os.Exit(1)
 	}
 	defer pool.Close()
+	metrics.RegisterPool(pool)
+	metricsAddr := os.Getenv("WORKER_METRICS_ADDR")
+	if metricsAddr == "" {
+		metricsAddr = "127.0.0.1:9091"
+	}
+	metricMux := http.NewServeMux()
+	metricMux.Handle("/metrics", metrics.Handler())
+	metricsServer := &http.Server{Addr: metricsAddr, Handler: metricMux, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, IdleTimeout: 30 * time.Second}
+	metricsListener, err := net.Listen("tcp", metricsAddr)
+	if err != nil {
+		logger.Error("worker metrics listen", slog.Any("error", err))
+		os.Exit(1)
+	}
+	defer func() { _ = metricsServer.Close() }()
+	go func() { _ = metricsServer.Serve(metricsListener) }()
 
 	redisAddr := net.JoinHostPort(cfg.RedisHost, strconv.Itoa(cfg.RedisPort))
 
@@ -83,7 +100,7 @@ func main() {
 	})
 	defer func() { _ = client.Close() }()
 
-	server := queue.NewServer(queue.ServerConfig{
+	server := queue.NewIsolatedServer(queue.ServerConfig{
 		RedisAddr:       redisAddr,
 		RedisPass:       cfg.RedisPassword,
 		RedisTLS:        cfg.RedisTLS,
@@ -91,7 +108,7 @@ func main() {
 		GracefulTimeout: queue.DefaultGracefulTimeout,
 		Middleware:      taskMiddleware,
 		Logger:          logger,
-	})
+	}, modelConcurrency())
 	defer func() { _ = server.Close() }()
 
 	openaiBaseURL := os.Getenv("OPENAI_BASE_URL")
@@ -211,9 +228,16 @@ func main() {
 			slog.Any("error", err))
 	}
 	dispatcher := &events.Dispatcher{
-		Pool:      pool,
-		Publisher: client,
+		Pool:        pool,
+		Publisher:   client,
+		MaxAttempts: -1,
 		Subscriptions: map[string][]events.Subscription{
+			events.TypeWhatsAppWebhookReceived:       {{Queue: queue.QWebhookProcessing, TaskType: queue.TaskWebhookProcess}},
+			events.TypePaymentWebhookReceived:        {{Queue: queue.QPaymentEvents, TaskType: queue.TaskPaymentProcess}},
+			events.TypeConversationCRMRequested:      {{Queue: queue.QCRMMaterialiser, TaskType: queue.TaskCRMProcess}},
+			events.TypeConversationCheckoutRequested: {{Queue: queue.QCheckout, TaskType: queue.TaskCheckout}},
+			events.TypeConversationOutboundRequested: {{Queue: queue.QOutbound, TaskType: queue.TaskOutboundSend}},
+			events.TypeConversationPushRequested:     {{Queue: queue.QPushNotifications, TaskType: queue.TaskPushSend}},
 			events.TypeOrderCreated: {
 				{Queue: queue.QPaymentInit, TaskType: queue.TaskPaymentInit},
 				{Queue: queue.QCRMMaterialiser, TaskType: queue.TaskProfileStats},
@@ -246,6 +270,9 @@ func cronHandler(spec string, deps workers.Deps) queue.Handler {
 		case "follow-up-scanner":
 			return workers.SweepFollowUps(ctx, deps)
 		case "outbox-sweep":
+			if err := workers.SweepConversationTurns(ctx, deps); err != nil {
+				return err
+			}
 			return workers.SweepOutbox(ctx, deps)
 		case "retention-scanner":
 			return workers.SweepRetention(ctx, deps)
@@ -301,4 +328,12 @@ func (p psInitiator) InitiatePayment(ctx context.Context, req workers.PaymentReq
 		return workers.PaymentLink{}, err
 	}
 	return workers.PaymentLink{ProviderReference: res.ProviderReference, PaymentURL: res.PaymentURL, Status: res.Status}, nil
+}
+
+func modelConcurrency() int {
+	n, err := strconv.Atoi(os.Getenv("MODEL_WORKER_CONCURRENCY"))
+	if err != nil || n <= 0 {
+		return 3
+	}
+	return n
 }

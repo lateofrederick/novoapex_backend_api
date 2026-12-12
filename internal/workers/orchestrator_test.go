@@ -46,11 +46,11 @@ func opipeDockerAlive(t *testing.T) {
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://localhost/_ping", nil)
 	if err != nil {
-		t.Skipf("docker ping request: %v", err)
+		t.Fatalf("docker ping request: %v", err)
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		t.Skipf("docker daemon unavailable at %s: %v", path, err)
+		t.Fatalf("docker daemon unavailable at %s: %v", path, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 }
@@ -99,6 +99,7 @@ func opipeStart(t *testing.T) *opipeEnv {
 		publisher: newOpipePublisher(),
 		llm:       &opipeLLM{},
 	}
+	e.publisher.beforeSnapshot = func() { opipeDrainConversationEvents(e.db, e.publisher) }
 	e.deps = workers.OrchestratorDeps{Pool: pool, Publisher: e.publisher, LLM: e.llm}
 	return e
 }
@@ -115,8 +116,10 @@ type opipeCapturedJob struct {
 }
 
 type opipePublisher struct {
-	mu   sync.Mutex
-	jobs []opipeCapturedJob
+	beforeSnapshot func()
+	drainMu        sync.Mutex
+	mu             sync.Mutex
+	jobs           []opipeCapturedJob
 }
 
 func newOpipePublisher() *opipePublisher { return &opipePublisher{} }
@@ -133,6 +136,11 @@ func (p *opipePublisher) Enqueue(_ context.Context, q, taskType string, payload 
 }
 
 func (p *opipePublisher) snapshot() []opipeCapturedJob {
+	p.drainMu.Lock()
+	if p.beforeSnapshot != nil {
+		p.beforeSnapshot()
+	}
+	p.drainMu.Unlock()
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	out := make([]opipeCapturedJob, len(p.jobs))
@@ -287,6 +295,7 @@ func TestOpipeTwoTurnHappyPathCreatesOrderAndTransitions(t *testing.T) {
 			r.Intent = "product_inquiry"
 			r.ReplyText = "Yes! We have that in stock."
 			r.ReferencedProductIDs = []string{shortID}
+			r.CrmSignals.DetectedItems = []orchestrator.DetectedItem{{ProductID: shortID, Quantity: 2}}
 		}),
 		opipeResp(func(r *orchestrator.LlmResponse) {
 			r.Intent = "product_inquiry"
@@ -870,7 +879,7 @@ func TestOpipeDebounceTaskIDDedupRealAsynq(t *testing.T) {
 	defer func() { _ = client.Close() }()
 
 	pub := queue.Publisher(client)
-	job := workers.OrchestratorJob{RecipientPhone: "+233555000111", SenderPhone: "+233555000222"}
+	job := workers.OrchestratorJob{RecipientPhone: "+233555000111", SenderPhone: "+233555000222", MessageID: "stable-message"}
 	if err := workers.PublishOrchestratorDebounce(ctx, pub, job); err != nil {
 		t.Fatal(err)
 	}
@@ -893,7 +902,7 @@ func TestOpipeDebounceTaskIDDedupRealAsynq(t *testing.T) {
 	for _, ti := range tasks {
 		ids[ti.ID]++
 	}
-	fixed := workers.OrchestratorDebounceTaskID("+233555000111", "+233555000222")
+	fixed := workers.OrchestratorDebounceTaskID("+233555000111", "+233555000222") + ":stable-message"
 	if ids[fixed] != 1 {
 		t.Errorf("debounce key occurrences = %d, want exactly 1", ids[fixed])
 	}
@@ -1546,5 +1555,52 @@ func TestOpipeHistoryFiltersAutomatedMessages(t *testing.T) {
 	}
 	if history[0].Parts[0].Text != "Hello! How can I help you?" {
 		t.Errorf("history[0] = %q, want 'Hello! How can I help you?'", history[0].Parts[0].Text)
+	}
+}
+
+// Test-only dispatcher boundary: observe jobs committed by a fenced turn.
+func opipeDrainConversationEvents(db *sql.DB, pub queue.Publisher) {
+	rows, err := db.Query(`SELECT id,event_type,payload FROM domain_events WHERE status='PENDING' AND event_type LIKE 'conversation.%' ORDER BY occurred_at,id`)
+	if err != nil {
+		panic(err)
+	}
+	type event struct {
+		id, kind string
+		payload  []byte
+	}
+	defer func() { _ = rows.Close() }()
+	var events []event
+	for rows.Next() {
+		var e event
+		if err := rows.Scan(&e.id, &e.kind, &e.payload); err != nil {
+			panic(err)
+		}
+		events = append(events, e)
+	}
+	err = rows.Err()
+	_ = rows.Close()
+	if err != nil {
+		panic(err)
+	}
+	for _, e := range events {
+		var q, task string
+		switch e.kind {
+		case "conversation.crm.requested":
+			q, task = queue.QCRMMaterialiser, queue.TaskCRMProcess
+		case "conversation.checkout.requested":
+			q, task = queue.QCheckout, queue.TaskCheckout
+		case "conversation.outbound.requested":
+			q, task = queue.QOutbound, queue.TaskOutboundSend
+		case "conversation.push.requested":
+			q, task = queue.QPushNotifications, queue.TaskPushSend
+		default:
+			panic(e.kind)
+		}
+		if err := pub.Enqueue(context.Background(), q, task, json.RawMessage(e.payload), nil); err != nil {
+			panic(err)
+		}
+		if _, err := db.Exec(`UPDATE domain_events SET status='PUBLISHED',published_at=CURRENT_TIMESTAMP WHERE id=$1`, e.id); err != nil {
+			panic(err)
+		}
 	}
 }

@@ -359,33 +359,6 @@ func (s *EmbeddingService) EmbedProductImageRow(ctx context.Context, productImag
 	return nil
 }
 
-// EmbedProductImages ports ImageEmbeddingService.embedProductImages: every
-// image sequentially; individual failures warn and continue.
-func (s *EmbeddingService) EmbedProductImages(ctx context.Context, productID string, force bool) error {
-	rows, err := s.pool.Query(ctx,
-		`SELECT id FROM product_images WHERE product_id = $1 ORDER BY position ASC`, productID)
-	if err != nil {
-		return fmt.Errorf("embedding: list images for product %s: %w", productID, err)
-	}
-	imageIDs, err := collectStrings(rows)
-	if err != nil {
-		return err
-	}
-	if len(imageIDs) == 0 {
-		s.log.Warn("product has no images; skipping image embedding", slog.String("product_id", productID))
-		return nil
-	}
-	for _, imgID := range imageIDs {
-		if err := s.EmbedProductImageRow(ctx, imgID, force); err != nil {
-			s.log.Warn("failed to embed image for product (continuing)",
-				slog.String("image_id", imgID),
-				slog.String("product_id", productID),
-				slog.Any("error", err))
-		}
-	}
-	return nil
-}
-
 // collectStrings drains a single-column string query (used for id lists).
 func collectStrings(rows Rows) ([]string, error) {
 	defer rows.Close()
@@ -399,69 +372,6 @@ func collectStrings(rows Rows) ([]string, error) {
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("embedding: iterate id rows: %w", err)
-	}
-	return out, nil
-}
-
-// SimilarProduct mirrors findSimilarProductsByImage's row shape.
-type SimilarProduct struct {
-	ID         string  `json:"id"`
-	Name       string  `json:"name"`
-	Price      float64 `json:"price"`
-	ImageURL   *string `json:"imageUrl"`
-	Distance   float64 `json:"-"`
-	Similarity float64 `json:"similarity"`
-}
-
-// FindSimilarProductsByImage ports ImageEmbeddingService.findSimilarProductsByImage
-// verbatim, including the two-level DISTINCT ON structure (the inner query
-// picks each product's best angle; the outer ranks and limits — Postgres
-// demands this split).
-func (s *EmbeddingService) FindSimilarProductsByImage(
-	ctx context.Context,
-	businessID string,
-	image []byte,
-	mimeType string,
-	threshold float64,
-	limit int,
-) ([]SimilarProduct, error) {
-	vector, err := s.generateImageEmbedding(ctx, image, mimeType)
-	if err != nil {
-		return nil, fmt.Errorf("embedding: generate query image vector: %w", err)
-	}
-	cosineDistanceThreshold := 1 - threshold
-
-	rows, err := s.pool.Query(ctx, `
-		SELECT * FROM (
-		  SELECT DISTINCT ON (p.id)
-		         p.id, p.name, p.price, pi.url AS image_url,
-		         pi.embedding <=> $2::vector AS distance
-		  FROM product_images pi
-		  JOIN products p ON p.id = pi.product_id
-		  WHERE p.business_id = $1
-		    AND p.is_available = true
-		    AND pi.embedding IS NOT NULL
-		    AND (pi.embedding <=> $2::vector) < $3
-		  ORDER BY p.id, distance
-		) best
-		ORDER BY distance
-		LIMIT $4;`, businessID, pgvector.NewVector(vector), cosineDistanceThreshold, limit)
-	if err != nil {
-		return nil, fmt.Errorf("embedding: similarity query for business %s: %w", businessID, err)
-	}
-	defer rows.Close()
-
-	out := make([]SimilarProduct, 0)
-	for rows.Next() {
-		var r SimilarProduct
-		if err := rows.Scan(&r.ID, &r.Name, &r.Price, &r.ImageURL, &r.Distance); err != nil {
-			return nil, fmt.Errorf("embedding: scan similarity row: %w", err)
-		}
-		r.Similarity = 1 - r.Distance
-		out = append(out, r)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("embedding: iterate similarity rows: %w", err)
 	}
 	return out, nil
 }

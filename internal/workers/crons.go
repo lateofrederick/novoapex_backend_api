@@ -52,6 +52,10 @@ func SweepOutbox(ctx context.Context, deps Deps) error {
 
 	now := time.Now().UTC()
 	cutoff := now.Add(-2 * time.Minute)
+	// A claimed send with no final write is ambiguous, not a fresh send.
+	if _, err := pool.Exec(ctx, `UPDATE outbound_messages SET status='delivery_unknown' WHERE status='sending' AND delivery_started_at<$1`, cutoff); err != nil {
+		return err
+	}
 
 	tx, err := pool.Begin(ctx)
 	if err != nil {

@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"regexp"
 	"time"
 
 	"github.com/google/uuid"
@@ -279,17 +278,4 @@ func symbolForCurrency(currency string) string {
 	default:
 		return "GH₵"
 	}
-}
-
-// s7a_requiresEscalation duplicates safety.guard.requiresEscalation
-// (libs/orchestrator/src/guards/safety.guard.ts) locally because
-// internal/domain (sibling-owned this wave) does not exist yet. Dedupe onto
-// domain.RequiresEscalation once it lands.
-var s7a_escalationPatterns = regexp.MustCompile(`(?i)\b(refund|police|scam|angry|not helpful|dispute)\b`)
-
-func s7a_requiresEscalation(textContent string) bool {
-	if textContent == "" {
-		return false
-	}
-	return s7a_escalationPatterns.MatchString(textContent)
 }

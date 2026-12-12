@@ -101,7 +101,7 @@ func (c *Client) SendPushNotifications(ctx context.Context, messages []PushMessa
 	if err != nil {
 		return nil, nil, fmt.Errorf("expo: post push notifications: %w", err)
 	}
-	defer res.Body.Close()
+	defer func() { _ = res.Body.Close() }()
 
 	respBody, err := io.ReadAll(res.Body)
 	if err != nil {

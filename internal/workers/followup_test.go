@@ -2,6 +2,7 @@ package workers
 
 import (
 	"encoding/json"
+	"github.com/novoapex/novoapex-backend-api/internal/domain"
 	"github.com/novoapex/novoapex-backend-api/internal/harness"
 	"github.com/novoapex/novoapex-backend-api/internal/queue"
 	"strings"
@@ -209,7 +210,7 @@ func TestS7A_RequiresEscalation_KeywordBoundaries(t *testing.T) {
 		{"hello there", false},
 	}
 	for _, tc := range cases {
-		if got := s7a_requiresEscalation(tc.text); got != tc.want {
+		if got := domain.RequiresEscalation(tc.text); got != tc.want {
 			t.Errorf("requiresEscalation(%q) = %v, want %v", tc.text, got, tc.want)
 		}
 	}

@@ -175,7 +175,9 @@ func TestS7b_RegisterCheckoutDispatches(t *testing.T) {
 		t.Fatalf("TaskCheckout not registered; got %v", reg.handlers)
 	}
 
+	_ = s7bPrepareCheckoutJob(t, s7bCheckoutJob(biz.ID, cust.ID, conv.ID, cust.Phone, "wamid.s7b-reg", []workers.DetectedItem{{ProductID: prod.ID[:8], Quantity: 2}}))
 	payload := fmt.Sprintf(`{
+ "orderIntentId":"intent:wamid.s7b-reg",
 		"businessId": %q, "customerId": %q, "conversationId": %q,
 		"customerPhone": %q, "sourceMessageId": "wamid.s7b-reg",
 		"detectedItems": [{"product_id": %q, "quantity": 2}]

@@ -42,7 +42,7 @@ func HandleRestock(ctx context.Context, deps RestockDeps, evt events.OrderCancel
 	txErr := pgx.BeginFunc(ctx, deps.Pool, func(tx pgx.Tx) error {
 		tag, err := tx.Exec(ctx,
 			`UPDATE orders SET stock_restored_at = CURRENT_TIMESTAMP
-			  WHERE id = $1 AND stock_restored_at IS NULL`, evt.OrderID)
+			  WHERE id = $1 AND stock_restored_at IS NULL AND status = 'CANCELLED'`, evt.OrderID)
 		if err != nil {
 			return err
 		}

@@ -11,7 +11,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -21,6 +20,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/shopspring/decimal"
 
+	"github.com/novoapex/novoapex-backend-api/internal/db/gen"
 	"github.com/novoapex/novoapex-backend-api/internal/orchestrator"
 	"github.com/novoapex/novoapex-backend-api/internal/queue"
 )
@@ -32,12 +32,12 @@ import (
 // orchAlreadyShownProducts ports getAlreadyShownProducts (:150-172):
 // window-blocked and failed sends are excluded — the customer never received
 // those, so they must not suppress a later legitimate send.
-func orchAlreadyShownProducts(ctx context.Context, pool *pgxpool.Pool, conversationID string) (map[string]string, error) {
+func orchAlreadyShownProducts(ctx context.Context, pool gen.DBTX, conversationID string) (map[string]string, error) {
 	rows, err := pool.Query(ctx,
 		`SELECT product_id, COALESCE(text_content,'') FROM outbound_messages
 		 WHERE conversation_id = $1 AND message_type = 'image'
 		   AND product_id IS NOT NULL
-		   AND status NOT IN ('failed','failed_24h_window_closed')
+		   AND status = 'sent'
 		 ORDER BY created_at ASC`, conversationID)
 	if err != nil {
 		return nil, fmt.Errorf("orchestrator: shown products: %w", err)
@@ -121,7 +121,7 @@ func orchSendProductImage(ctx context.Context, deps OrchestratorDeps, oc orchCon
 		return nil
 	}
 	var productID, name, priceText string
-	err := deps.Pool.QueryRow(ctx,
+	err := deps.database().QueryRow(ctx,
 		`SELECT id, name, price::text FROM products
 		 WHERE id LIKE $1 || '%' AND business_id = $2 ORDER BY id LIMIT 1`,
 		shortID, oc.businessID).Scan(&productID, &name, &priceText)
@@ -134,7 +134,7 @@ func orchSendProductImage(ctx context.Context, deps OrchestratorDeps, oc orchCon
 		return fmt.Errorf("orchestrator: parse price %s: %w", priceText, err)
 	}
 	var imageURL *string
-	err = deps.Pool.QueryRow(ctx,
+	err = deps.database().QueryRow(ctx,
 		`SELECT url FROM product_images WHERE product_id = $1 ORDER BY position ASC LIMIT 1`,
 		productID).Scan(&imageURL)
 	if err != nil || imageURL == nil {
@@ -168,14 +168,14 @@ type outboundRow struct {
 func orchEnqueueOutboundText(ctx context.Context, deps OrchestratorDeps, businessID, conversationID, textContent string) error {
 	textContent = stripInternalProductIDs(textContent)
 	outID := uuid.NewString()
-	within, err := orchWithin24hWindow(ctx, deps.Pool, conversationID)
+	within, err := orchWithin24hWindow(ctx, deps.database(), conversationID)
 	if err != nil {
 		return err
 	}
 	if !within {
 		slog.Warn("Compliance Block: Cannot send free-form message - 24h window closed.",
 			"conversationId", conversationID)
-		return orchInsertOutboundRow(ctx, deps.Pool, outboundRow{
+		return orchInsertOutboundRow(ctx, deps.database(), outboundRow{
 			id: outID, businessID: businessID, conversationID: conversationID,
 			messageType: "text", textContent: ptr(textContent),
 			rawPayload: []byte("{}"), status: "failed_24h_window_closed",
@@ -189,7 +189,7 @@ func orchEnqueueOutboundText(ctx context.Context, deps OrchestratorDeps, busines
 	if err != nil {
 		return fmt.Errorf("orchestrator: marshal text payload: %w", err)
 	}
-	if err := orchInsertOutboundRow(ctx, deps.Pool, outboundRow{
+	if err := orchInsertOutboundRow(ctx, deps.database(), outboundRow{
 		id: outID, businessID: businessID, conversationID: conversationID,
 		messageType: "text", textContent: ptr(textContent),
 		rawPayload: raw, status: "pending",
@@ -202,14 +202,14 @@ func orchEnqueueOutboundText(ctx context.Context, deps OrchestratorDeps, busines
 // orchEnqueueOutboundImage ports enqueueOutboundImageMessage (:83-141).
 func orchEnqueueOutboundImage(ctx context.Context, deps OrchestratorDeps, businessID, conversationID, imageUrl, caption, productID string) error {
 	outID := uuid.NewString()
-	within, err := orchWithin24hWindow(ctx, deps.Pool, conversationID)
+	within, err := orchWithin24hWindow(ctx, deps.database(), conversationID)
 	if err != nil {
 		return err
 	}
 	if !within {
 		slog.Warn("Compliance Block: Cannot send image message - 24h window closed.",
 			"conversationId", conversationID)
-		return orchInsertOutboundRow(ctx, deps.Pool, outboundRow{
+		return orchInsertOutboundRow(ctx, deps.database(), outboundRow{
 			id: outID, businessID: businessID, conversationID: conversationID,
 			messageType: "image", textContent: ptr(caption),
 			imageURL: ptr(imageUrl), productID: ptr(productID),
@@ -224,7 +224,7 @@ func orchEnqueueOutboundImage(ctx context.Context, deps OrchestratorDeps, busine
 	if err != nil {
 		return fmt.Errorf("orchestrator: marshal image payload: %w", err)
 	}
-	if err := orchInsertOutboundRow(ctx, deps.Pool, outboundRow{
+	if err := orchInsertOutboundRow(ctx, deps.database(), outboundRow{
 		id: outID, businessID: businessID, conversationID: conversationID,
 		messageType: "image", textContent: ptr(caption),
 		imageURL: ptr(imageUrl), productID: ptr(productID),
@@ -235,14 +235,14 @@ func orchEnqueueOutboundImage(ctx context.Context, deps OrchestratorDeps, busine
 	return orchPublishOutbound(ctx, deps.Publisher, outID)
 }
 
-func orchInsertOutboundRow(ctx context.Context, pool *pgxpool.Pool, r outboundRow) error {
+func orchInsertOutboundRow(ctx context.Context, pool gen.DBTX, r outboundRow) error {
 	if _, err := pool.Exec(ctx,
 		`INSERT INTO outbound_messages
 		   (id, recipient_phone, message_type, text_content, image_url, product_id,
-		    raw_payload, status, business_id, conversation_id, created_at)
+		    raw_payload, status, business_id, conversation_id, created_at, automation_generation)
 		 VALUES ($1,
 		         (SELECT customer_phone FROM conversations WHERE id = $2),
-		         $3, $4, $5, $6, $7, $8, $9, $2, CURRENT_TIMESTAMP)`,
+		         $3, $4, $5, $6, $7, $8, $9, $2, CURRENT_TIMESTAMP, (SELECT processing_generation FROM conversations WHERE id=$2))`,
 		r.id, r.conversationID, r.messageType, r.textContent, r.imageURL, r.productID,
 		r.rawPayload, r.status, r.businessID); err != nil {
 		return fmt.Errorf("orchestrator: insert outbound row: %w", err)
@@ -254,7 +254,7 @@ func orchPublishOutbound(ctx context.Context, pub queue.Publisher, outboundMessa
 	return queue.PublishOutbound(ctx, pub, outboundMessageID)
 }
 
-func orchWithin24hWindow(ctx context.Context, pool *pgxpool.Pool, conversationID string) (bool, error) {
+func orchWithin24hWindow(ctx context.Context, pool gen.DBTX, conversationID string) (bool, error) {
 	var latest *time.Time
 	err := pool.QueryRow(ctx,
 		`SELECT max("timestamp") FROM inbound_messages WHERE conversation_id = $1`,
@@ -269,7 +269,7 @@ func orchWithin24hWindow(ctx context.Context, pool *pgxpool.Pool, conversationID
 // escalation + CRM emission (T8.19/T8.20/T8.25)
 // ---------------------------------------------------------------------------
 
-func orchSetEscalated(ctx context.Context, pool *pgxpool.Pool, conversationID, reason string) error {
+func orchSetEscalated(ctx context.Context, pool gen.DBTX, conversationID, reason string) error {
 	_, err := pool.Exec(ctx,
 		`UPDATE conversations SET is_escalated_to_human = true, escalation_reason = $2,
 		 updated_at = CURRENT_TIMESTAMP WHERE id = $1`,
@@ -283,11 +283,11 @@ func orchSetEscalated(ctx context.Context, pool *pgxpool.Pool, conversationID, r
 // orchEscalate sets flag+reason then enqueues the notice through the normal
 // 24h-window path (source: enforceSafetyGuardrails :459-470).
 func orchEscalate(ctx context.Context, deps OrchestratorDeps, conversationID, reason, notice string) error {
-	if err := orchSetEscalated(ctx, deps.Pool, conversationID, reason); err != nil {
+	if err := orchSetEscalated(ctx, deps.database(), conversationID, reason); err != nil {
 		return err
 	}
 	var businessID string
-	if err := deps.Pool.QueryRow(ctx,
+	if err := deps.database().QueryRow(ctx,
 		`SELECT business_id FROM conversations WHERE id = $1`, conversationID).Scan(&businessID); err != nil {
 		return fmt.Errorf("orchestrator: escalate conversation lookup %s: %w", conversationID, err)
 	}
@@ -344,6 +344,7 @@ func orchCheckoutJob(oc orchContext, latest *orchLatest, resp orchestrator.LlmRe
 		source = latest.whatsappID
 	}
 	return CheckoutJob{
+		Generation:        oc.generation,
 		BusinessID:        oc.businessID,
 		CustomerID:        oc.customerID,
 		ConversationID:    oc.conversationID,
@@ -404,7 +405,7 @@ func orchCurrencyFor(code string) orchCurrencyDisplay {
 // live product row, so a since-renamed or deleted product still resolves to
 // what the customer actually bought. Only worth calling for a returning
 // customer — callers gate this on profileTotalOrders > 0.
-func orchFavoriteProduct(ctx context.Context, pool *pgxpool.Pool, customerID string) (string, error) {
+func orchFavoriteProduct(ctx context.Context, pool gen.DBTX, customerID string) (string, error) {
 	var name string
 	err := pool.QueryRow(ctx, `
 		SELECT oi.product_name
@@ -463,171 +464,4 @@ func orchDeref(s *string, fallback string) string {
 		return fallback
 	}
 	return *s
-}
-
-// ---------------------------------------------------------------------------
-// transcript driver glue (used by internal/harness golden-transcript runner)
-// ---------------------------------------------------------------------------
-
-// TranscriptWebhookDriver returns an HTTP-less Go-stack driver for the golden
-// transcript harness: it persists the scripted webhook payload as an inbound
-// row (the webhook-processing stage's persistence contract), runs one
-// debounced orchestrator pass including the completion re-check, then drains
-// emitted CRM jobs synchronously so durable effects settle immediately.
-func TranscriptWebhookDriver(orch OrchestratorDeps, crm CRMDeps) func(ctx context.Context, payload []byte) error {
-	return func(ctx context.Context, payload []byte) error {
-		msg, recipient, err := orchParseWebhookPayload(payload)
-		if err != nil {
-			return err
-		}
-		if _, err := poolExec(ctx, orch.Pool,
-			`INSERT INTO inbound_messages
-			   (id, whatsapp_message_id, sender_phone, recipient_phone, message_type,
-			    text_content, raw_payload, timestamp, created_at)
-			 VALUES ($1, $2, $3, $4, $5, NULLIF($6,''), $7::jsonb, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`,
-			uuid.NewString(), msg.id, msg.from, recipient, msg.msgType, msg.text, msg.raw); err != nil {
-			return err
-		}
-
-		capture := newCapturingPublisher(orch.Publisher)
-		deps := orch
-		deps.Publisher = capture
-		job := OrchestratorJob{RecipientPhone: recipient, SenderPhone: msg.from}
-		mark, err := inboundMark(ctx, deps.Pool, job)
-		if err != nil {
-			return err
-		}
-		if err := HandleDebouncedConversation(ctx, deps, job); err != nil {
-			return err
-		}
-		if err := reenqueueIfNewerInbound(ctx, deps, job, mark); err != nil {
-			return err
-		}
-		for _, j := range capture.drain() {
-			if j.taskType != queue.TaskCRMProcess {
-				continue
-			}
-			var cj CRMSignalJob
-			if err := json.Unmarshal(j.payload, &cj); err != nil {
-				return fmt.Errorf("transcript driver: decode crm job: %w", err)
-			}
-			if err := HandleCRMSignals(ctx, crm, cj); err != nil {
-				return fmt.Errorf("transcript driver: crm materialise: %w", err)
-			}
-		}
-		return nil
-	}
-}
-
-// capturingPublisher wraps a Publisher recording every enqueue so test
-// drivers can drain downstream stages synchronously.
-type capturingPublisher struct {
-	next queue.Publisher
-	jobs chan capturedJob
-}
-
-type capturedJob struct {
-	queue    string
-	taskType string
-	payload  []byte
-	opts     *queue.EnqueueOpts
-}
-
-func newCapturingPublisher(next queue.Publisher) *capturingPublisher {
-	return &capturingPublisher{next: next, jobs: make(chan capturedJob, 128)}
-}
-
-func (c *capturingPublisher) Enqueue(ctx context.Context, q, taskType string, payload any, opts *queue.EnqueueOpts) error {
-	body, err := json.Marshal(payload)
-	if err != nil {
-		return fmt.Errorf("capturing publisher: marshal %s payload: %w", taskType, err)
-	}
-	select {
-	case c.jobs <- capturedJob{queue: q, taskType: taskType, payload: body, opts: opts}:
-	default:
-		return fmt.Errorf("capturing publisher: buffer overflow")
-	}
-	return c.next.Enqueue(ctx, q, taskType, payload, opts)
-}
-
-func (c *capturingPublisher) drain() []capturedJob {
-	var out []capturedJob
-	for {
-		select {
-		case j := <-c.jobs:
-			out = append(out, j)
-		default:
-			return out
-		}
-	}
-}
-
-var orchWaEnvelope = regexp.MustCompile(`(?s)^\s*\{`)
-
-type orchWebhookMessage struct {
-	id      string
-	from    string
-	msgType string
-	text    string
-	raw     string
-}
-
-func orchParseWebhookPayload(payload []byte) (orchWebhookMessage, string, error) {
-	var doc struct {
-		Entry []struct {
-			Changes []struct {
-				Value struct {
-					Metadata struct {
-						PhoneNumberID string `json:"phone_number_id"`
-					} `json:"metadata"`
-					Messages []struct {
-						ID   string          `json:"id"`
-						From string          `json:"from"`
-						Type string          `json:"type"`
-						Text json.RawMessage `json:"text,omitempty"`
-					} `json:"messages"`
-				} `json:"value"`
-			} `json:"changes"`
-		} `json:"entry"`
-	}
-	if !orchWaEnvelope.Match(payload) {
-		return orchWebhookMessage{}, "", fmt.Errorf("transcript driver: not a webhook JSON payload")
-	}
-	if err := json.Unmarshal(payload, &doc); err != nil {
-		return orchWebhookMessage{}, "", fmt.Errorf("transcript driver: decode webhook: %w", err)
-	}
-	if len(doc.Entry) == 0 || len(doc.Entry[0].Changes) == 0 {
-		return orchWebhookMessage{}, "", fmt.Errorf("transcript driver: empty webhook payload")
-	}
-	value := doc.Entry[0].Changes[0].Value
-	if len(value.Messages) == 0 {
-		return orchWebhookMessage{}, "", fmt.Errorf("transcript driver: no messages in webhook payload")
-	}
-	m := value.Messages[0]
-	rawMsg := map[string]any{}
-	_ = json.Unmarshal(payload, &rawMsg)
-	msgObj := map[string]any{"id": m.ID, "from": m.From, "type": m.Type}
-	if len(m.Text) > 0 {
-		var body struct {
-			Body string `json:"body"`
-		}
-		_ = json.Unmarshal(m.Text, &body)
-		msgObj["text"] = map[string]string{"body": body.Body}
-	}
-	raw, _ := json.Marshal(msgObj)
-	text := ""
-	if m.Type == "text" && len(m.Text) > 0 {
-		var body struct {
-			Body string `json:"body"`
-		}
-		_ = json.Unmarshal(m.Text, &body)
-		text = body.Body
-	}
-	return orchWebhookMessage{id: m.ID, from: m.From, msgType: m.Type, text: text, raw: string(raw)},
-		value.Metadata.PhoneNumberID, nil
-}
-
-func poolExec(ctx context.Context, pool *pgxpool.Pool, query string, args ...any) (any, error) {
-	tag, err := pool.Exec(ctx, query, args...)
-	return tag, err
 }

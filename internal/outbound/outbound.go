@@ -19,7 +19,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/google/uuid"
 	"log/slog"
+	"net"
 	"strings"
 	"time"
 
@@ -27,6 +29,9 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
+
+// ErrBusy asks the queue to reschedule without occupying a worker or DB connection.
+var ErrBusy = errors.New("outbound conversation is busy")
 
 // Sender is the WhatsApp surface delivery needs; *whatsapp.Client satisfies it.
 type Sender interface {
@@ -96,31 +101,39 @@ func Deliver(ctx context.Context, deps Deps, outboundMessageID string, finalAtte
 		return deliverOutbound(ctx, deps.Pool, deps.WA, m, true, finalAttempt)
 	}
 
-	conn, err := deps.Pool.Acquire(ctx)
+	token := uuid.NewString()
+	var claimed string
+	err = deps.Pool.QueryRow(ctx, `INSERT INTO conversation_delivery_leases(conversation_id,token,expires_at) VALUES($1,$2,CURRENT_TIMESTAMP+interval '1 minute') ON CONFLICT(conversation_id) DO UPDATE SET token=EXCLUDED.token,expires_at=EXCLUDED.expires_at WHERE conversation_delivery_leases.expires_at<CURRENT_TIMESTAMP RETURNING token`, *m.conversation, token).Scan(&claimed)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrBusy
+	} // another worker owns this backlog; pending rows remain recoverable
 	if err != nil {
-		return fmt.Errorf("outbound: acquire connection: %w", err)
-	}
-	lockKey := "outbound-conversation:" + *m.conversation
-	if _, err := conn.Exec(ctx, `SELECT pg_advisory_lock(hashtext($1))`, lockKey); err != nil {
-		conn.Release()
-		return fmt.Errorf("outbound: lock conversation %s: %w", *m.conversation, err)
+		return fmt.Errorf("outbound: claim conversation: %w", err)
 	}
 	defer func() {
-		if _, uerr := conn.Exec(context.WithoutCancel(ctx), `SELECT pg_advisory_unlock(hashtext($1))`, lockKey); uerr != nil {
-			// A connection that may still hold the lock must not return to the
-			// pool; closing it makes Postgres release the lock.
-			_ = conn.Hijack().Close(context.WithoutCancel(ctx))
-			return
+		_, _ = deps.Pool.Exec(context.WithoutCancel(ctx), `DELETE FROM conversation_delivery_leases WHERE conversation_id=$1 AND token=$2`, *m.conversation, token)
+	}()
+	heartbeatCtx, stopHeartbeat := context.WithCancel(ctx)
+	defer stopHeartbeat()
+	go func() {
+		ticker := time.NewTicker(15 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-heartbeatCtx.Done():
+				return
+			case <-ticker.C:
+				_, _ = deps.Pool.Exec(heartbeatCtx, `UPDATE conversation_delivery_leases SET expires_at=CURRENT_TIMESTAMP+interval '1 minute' WHERE conversation_id=$1 AND token=$2`, *m.conversation, token)
+			}
 		}
-		conn.Release()
 	}()
 
-	rows, err := conn.Query(ctx, `
+	rows, err := deps.Pool.Query(ctx, `
 		SELECT `+outboundColumns+`
 		  FROM outbound_messages o
 		  JOIN businesses b ON b.id = o.business_id
 		 WHERE o.conversation_id = $1 AND o.status = 'pending' AND o.seq <= $2
-		 ORDER BY o.seq`, *m.conversation, m.seq)
+		 ORDER BY o.seq LIMIT 25`, *m.conversation, m.seq)
 	if err != nil {
 		return fmt.Errorf("outbound: load conversation backlog: %w", err)
 	}
@@ -132,7 +145,7 @@ func Deliver(ctx context.Context, deps Deps, outboundMessageID string, finalAtte
 	var ownErr error
 	for _, msg := range backlog {
 		own := msg.id == outboundMessageID
-		if err := deliverOutbound(ctx, conn, deps.WA, msg, own, own && finalAttempt); err != nil {
+		if err := deliverOutbound(ctx, deps.Pool, deps.WA, msg, own, own && finalAttempt); err != nil {
 			if own {
 				ownErr = err
 			}
@@ -141,12 +154,24 @@ func Deliver(ctx context.Context, deps Deps, outboundMessageID string, finalAtte
 			// rather than stalling the whole conversation behind it.
 		}
 	}
-	// Our row absent from the backlog means another task already delivered
-	// it while we waited for the lock.
-	return ownErr
+	if ownErr != nil {
+		return ownErr
+	}
+	var status string
+	if err := deps.Pool.QueryRow(ctx, `SELECT status FROM outbound_messages WHERE id=$1`, outboundMessageID).Scan(&status); err != nil {
+		return err
+	}
+	if status == "pending" {
+		return ErrBusy
+	}
+	return nil
 }
 
 func skipOutbound(ctx context.Context, m outboundMessage) bool {
+	if m.status == "sending" || m.status == "delivery_unknown" {
+		slog.ErrorContext(ctx, "Outbound delivery requires reconciliation", "outboundMessageId", m.id, "status", m.status)
+		return true
+	}
 	if m.status == "sent" {
 		slog.WarnContext(ctx, fmt.Sprintf("Message %s is already sent, skipping.", m.id))
 		return true
@@ -165,18 +190,29 @@ func skipOutbound(ctx context.Context, m outboundMessage) bool {
 // the final attempt, recorded as 'failed').
 func deliverOutbound(ctx context.Context, db dbtx, wa Sender, m outboundMessage, own, markFailed bool) error {
 	slog.InfoContext(ctx, "Processing outbound message job", "outboundMessageId", m.id, "seq", m.seq)
+	token := uuid.NewString()
+	tag, err := db.Exec(ctx, `UPDATE outbound_messages SET status='sending',delivery_token=$2,delivery_started_at=CURRENT_TIMESTAMP WHERE id=$1 AND status IN ('pending','failed') AND (automation_generation IS NULL OR automation_generation=(SELECT processing_generation FROM conversations WHERE id=outbound_messages.conversation_id))`, m.id, token)
+	if err != nil {
+		return fmt.Errorf("outbound: persist delivery claim: %w", err)
+	}
+	if tag.RowsAffected() != 1 {
+		_, _ = db.Exec(ctx, `UPDATE outbound_messages SET status='failed_human_takeover' WHERE id=$1 AND status='pending' AND automation_generation IS NOT NULL AND automation_generation<>(SELECT processing_generation FROM conversations WHERE id=outbound_messages.conversation_id)`, m.id)
+		return nil
+	}
 
 	metaResponse, sendErr := sendOutbound(ctx, wa, m)
 	if sendErr != nil {
-		slog.ErrorContext(ctx, fmt.Sprintf("Failed to send message %s: %v", m.id, sendErr))
+		status := "pending"
 		if markFailed {
-			errBody, _ := json.Marshal(map[string]string{"error": sendErr.Error()})
-			if _, uerr := db.Exec(ctx,
-				`UPDATE outbound_messages SET status = 'failed', meta_response = $2 WHERE id = $1`,
-				m.id, errBody); uerr != nil {
-				slog.ErrorContext(ctx, "Failed to mark outbound message failed",
-					"outboundMessageId", m.id, "error", uerr.Error())
-			}
+			status = "failed"
+		}
+		var networkErr net.Error
+		if errors.As(sendErr, &networkErr) || errors.Is(sendErr, context.Canceled) || errors.Is(sendErr, context.DeadlineExceeded) {
+			status = "delivery_unknown"
+		}
+		errBody, _ := json.Marshal(map[string]string{"error": sendErr.Error()})
+		if _, err := db.Exec(context.WithoutCancel(ctx), `UPDATE outbound_messages SET status=$3,meta_response=$4 WHERE id=$1 AND delivery_token=$2`, m.id, token, status, errBody); err != nil {
+			return fmt.Errorf("outbound: record delivery failure: %w", err)
 		}
 		return fmt.Errorf("outbound: send %s: %w", m.id, sendErr)
 	}
@@ -193,8 +229,8 @@ func deliverOutbound(ctx context.Context, db dbtx, wa Sender, m outboundMessage,
 	// The message is already on the customer's phone: a failed status write
 	// must not trigger a retry (that would double-send), so it is logged only.
 	if _, err := db.Exec(ctx,
-		`UPDATE outbound_messages SET status = 'sent', whatsapp_message_id = $2, meta_response = $3 WHERE id = $1`,
-		m.id, waID, metaJSON); err != nil {
+		`UPDATE outbound_messages SET status = 'sent', whatsapp_message_id = $2, meta_response = $3 WHERE id = $1 AND delivery_token=$4`,
+		m.id, waID, metaJSON, token); err != nil {
 		slog.ErrorContext(ctx, "Message sent but status update failed",
 			"outboundMessageId", m.id, "error", err.Error())
 		return nil

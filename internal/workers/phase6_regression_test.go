@@ -25,6 +25,23 @@ func TestRegression_DuplicateOrderProducesOneOrderOneLink(t *testing.T) {
 		[]workers.DetectedItem{{ProductID: prod.ID[:8], Quantity: 2}}))
 	orderID := s7bScalarString(t, `SELECT id FROM orders WHERE conversation_id = $1`, conv.ID)
 
+	// Dispatch + payment-init: one link, one Paystack call.
+	paystack := &paystackFake{}
+	dispatcher := &events.Dispatcher{
+		Pool:      env.dbw.pool,
+		Publisher: env.publisher,
+		Subscriptions: map[string][]events.Subscription{
+			events.TypeOrderCreated: {{Queue: "payment-init", TaskType: "payment-init:initiate"}},
+		},
+	}
+	if _, err := dispatcher.Drain(ctx()); err != nil {
+		t.Fatalf("dispatcher.Drain: %v", err)
+	}
+	evt := s7bReadOrderCreatedEvent(t, orderID)
+	if err := workers.HandlePaymentInit(ctx(), workers.PaymentInitDeps{Pool: env.dbw.pool, Publisher: env.publisher, Paystack: paystack}, evt); err != nil {
+		t.Fatalf("HandlePaymentInit: %v", err)
+	}
+
 	// Customer pays.
 	if err := workers.HandlePaymentEvent(ctx(), s7bPaymentDeps(), s7bChargeEvent(orderID, cust.Phone, biz.ID, "success")); err != nil {
 		t.Fatalf("payment success: %v", err)
@@ -42,23 +59,6 @@ func TestRegression_DuplicateOrderProducesOneOrderOneLink(t *testing.T) {
 	}
 	if got := s7bScalarInt(t, `SELECT COUNT(*) FROM domain_events WHERE event_type = 'order.created' AND payload->>'conversationId' = $1`, conv.ID); got != 1 {
 		t.Fatalf("order.created events = %d, want exactly 1", got)
-	}
-
-	// Dispatch + payment-init: one link, one Paystack call.
-	paystack := &paystackFake{}
-	dispatcher := &events.Dispatcher{
-		Pool:      env.dbw.pool,
-		Publisher: env.publisher,
-		Subscriptions: map[string][]events.Subscription{
-			events.TypeOrderCreated: {{Queue: "payment-init", TaskType: "payment-init:initiate"}},
-		},
-	}
-	if _, err := dispatcher.Drain(ctx()); err != nil {
-		t.Fatalf("dispatcher.Drain: %v", err)
-	}
-	evt := s7bReadOrderCreatedEvent(t, orderID)
-	if err := workers.HandlePaymentInit(ctx(), workers.PaymentInitDeps{Pool: env.dbw.pool, Publisher: env.publisher, Paystack: paystack}, evt); err != nil {
-		t.Fatalf("HandlePaymentInit: %v", err)
 	}
 
 	if paystack.count() != 1 {

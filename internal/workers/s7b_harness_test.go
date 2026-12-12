@@ -49,11 +49,11 @@ func s7bDockerAlive(t *testing.T) {
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://localhost/_ping", nil)
 	if err != nil {
-		t.Skipf("docker ping request: %v", err)
+		t.Fatalf("docker ping request: %v", err)
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		t.Skipf("docker daemon unavailable at %s: %v", path, err)
+		t.Fatalf("docker daemon unavailable at %s: %v", path, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 }
@@ -188,8 +188,30 @@ func s7bCheckoutJob(bizID, custID, convID, phone, sourceMsg string, items []work
 }
 
 // s7bRunCheckout drives the checkout pipeline for one confirmed order.
+func s7bPrepareCheckoutJob(t *testing.T, job workers.CheckoutJob) workers.CheckoutJob {
+	t.Helper()
+	if job.OrderIntentID == nil {
+		id := "intent:" + job.SourceMessageID
+		items, err := json.Marshal(job.DetectedItems)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fulfillment := "DELIVERY"
+		if job.FulfillmentChoice != nil && *job.FulfillmentChoice == "pickup" {
+			fulfillment = "PICKUP"
+		}
+		if _, err := env.dbw.pool.Exec(ctx(), `INSERT INTO order_intents(id,business_id,customer_id,conversation_id,status,total_amount,currency,fulfillment_type,location_id,items,source_message_id,expires_at) VALUES($1,$2,$3,$4,'CONFIRMED',0,'GHS',$5,$8,$6,$7,CURRENT_TIMESTAMP+interval '15 minutes') ON CONFLICT(id) DO NOTHING`, id, job.BusinessID, job.CustomerID, job.ConversationID, fulfillment, items, "stage:"+job.SourceMessageID, job.PickupLocationID); err != nil {
+			t.Fatal(err)
+		}
+		job.OrderIntentID = &id
+	}
+
+	return job
+}
+
 func s7bRunCheckout(t *testing.T, job workers.CheckoutJob) {
 	t.Helper()
+	job = s7bPrepareCheckoutJob(t, job)
 	if err := workers.HandleCheckout(ctx(), env.checkout, job); err != nil {
 		t.Fatalf("HandleCheckout: %v", err)
 	}

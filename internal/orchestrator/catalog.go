@@ -215,8 +215,12 @@ func GetSemanticCatalog(ctx context.Context, pool *pgxpool.Pool, oa *openai.Clie
 		return "", err
 	}
 
+	return formatSemanticCatalog(products, totalCount, currency), nil
+}
+
+func formatSemanticCatalog(products []ProductHit, totalCount int64, currency string) string {
 	if len(products) == 0 { // :212-214
-		return "=== CATALOG ===\nNo products matched your query. Try describing what you're looking for.\n", nil
+		return "=== CATALOG ===\nNo products matched your query. Try describing what you're looking for.\n"
 	}
 
 	header := fmt.Sprintf("=== CATALOG (showing %d most relevant of %d+ products) ===\n",
@@ -225,7 +229,7 @@ func GetSemanticCatalog(ctx context.Context, pool *pgxpool.Pool, oa *openai.Clie
 	for i, p := range products {
 		body[i] = FormatProduct(p, currency)
 	}
-	return header + strings.Join(body, "\n") + "\n", nil // :219
+	return header + strings.Join(body, "\n") + "\n" // :219
 }
 
 // LocationRow is one active, pickup-enabled shop.
@@ -391,6 +395,7 @@ func ContextForBusiness(ctx context.Context, deps RetrieverDeps, args ContextArg
 		return fail(err)
 	}
 
+	var vector []float32
 	if count <= FullCatalogThreshold { // :51-57
 		section, err := GetFullCatalog(ctx, deps.Pool, args.BusinessID, args.Currency)
 		if err != nil {
@@ -398,14 +403,26 @@ func ContextForBusiness(ctx context.Context, deps RetrieverDeps, args ContextArg
 		}
 		contextString.WriteString(section)
 	} else {
-		section, err := GetSemanticCatalog(ctx, deps.Pool, deps.OpenAI, args.BusinessID, args.UserText, args.Currency)
+		var err error
+		vector, err = embedUserMessage(ctx, deps.OpenAI, args.UserText)
+		if err != nil {
+			return fail(err)
+		}
+		products, err := semanticProductSearchVector(ctx, deps.Pool, args.BusinessID, vector)
+		section := formatSemanticCatalog(products, count, args.Currency)
 		if err != nil {
 			return fail(err)
 		}
 		contextString.WriteString(section)
 	}
 
-	faqs, err := SearchFaqs(ctx, deps.Pool, deps.OpenAI, args.BusinessID, args.UserText) // :59-60
+	if vector == nil {
+		vector, err = embedUserMessage(ctx, deps.OpenAI, args.UserText)
+		if err != nil {
+			return fail(err)
+		}
+	}
+	faqs, err := searchFaqsVector(ctx, deps.Pool, args.BusinessID, vector) // :59-60
 	if err != nil {
 		return fail(err)
 	}
