@@ -97,55 +97,41 @@ func TestS3_Throttle_IPKeying(t *testing.T) {
 	}
 }
 
-// Leftmost X-Forwarded-For wins over RemoteAddr (trust proxy = 1).
-func TestS3_Throttle_XFFKeying(t *testing.T) {
-	var hits int
-	h := s3ThrottleHandler("AuthController-requestOtp-default", 2, time.Minute, &hits)
-
-	do := func(xff string) int {
+func TestThrottleTrustedProxyChain(t *testing.T) {
+	proxy, err := httpx.TrustedProxies([]string{"172.31.0.9/32"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := proxy(s3ThrottleHandler("audit-trusted", 1, time.Minute, nil))
+	do := func(xff, remote string) int {
 		req := httptest.NewRequest(http.MethodPost, "/auth/request-otp", nil)
-		req.RemoteAddr = "172.31.0.9:4444" // the proxy's address
-		if xff != "" {
-			req.Header.Set("X-Forwarded-For", xff)
-		}
+		req.RemoteAddr = remote
+		req.Header.Set("X-Forwarded-For", xff)
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
 		return rec.Code
 	}
+	if got := do("198.51.100.3, 203.0.113.7", "172.31.0.9:4444"); got != 200 {
+		t.Fatal(got)
+	}
+	// A spoofed prefix cannot reset the actual edge client's budget.
+	if got := do("198.51.100.4, 203.0.113.7", "172.31.0.9:4444"); got != 429 {
+		t.Fatalf("spoofed prefix=%d", got)
+	}
+	if got := do("203.0.113.8", "172.31.0.9:4444"); got != 200 {
+		t.Fatalf("distinct trusted client=%d", got)
+	}
+	if got := do("203.0.113.9", "198.51.100.20:4444"); got != 200 {
+		t.Fatal(got)
+	}
+	if got := do("203.0.113.10", "198.51.100.20:4444"); got != 429 {
+		t.Fatalf("untrusted header reset budget=%d", got)
+	}
+}
 
-	for i := 0; i < 2; i++ {
-		if code := do("203.0.113.7"); code != 200 {
-			t.Fatalf("xff client hit %d = %d", i, code)
-		}
-	}
-	if code := do("203.0.113.7"); code != 429 {
-		t.Fatalf("xff client third request = %d, want 429", code)
-	}
-	// Same socket peer but different forwarded client -> separate bucket.
-	if code := do("203.0.113.8"); code != 200 {
-		t.Fatalf("different XFF client = %d, want 200", code)
-	}
-	// No XFF at all -> falls back to RemoteAddr host.
-	if code := do(""); code != 200 {
-		t.Fatalf("RemoteAddr fallback = %d, want 200", code)
-	}
-
-	tracker := func(xff, remote string) string {
-		req := httptest.NewRequest("GET", "/", nil)
-		req.RemoteAddr = remote
-		if xff != "" {
-			req.Header.Set("X-Forwarded-For", xff)
-		}
-		return httpx.ThrottleTracker(req)
-	}
-	if got := tracker("198.51.100.3, 10.0.0.5", "10.0.0.5:9"); got != "198.51.100.3" {
-		t.Fatalf("multi-entry XFF tracker = %q, want leftmost", got)
-	}
-	if got := tracker("", "10.0.0.5:9"); got != "10.0.0.5" {
-		t.Fatalf("no-XFF tracker = %q, want RemoteAddr host", got)
-	}
-	if got := tracker("  ,  ,198.51.100.9 ", "x"); got != "198.51.100.9" {
-		t.Fatalf("sparse XFF tracker = %q", got)
+func TestTrustedProxyRejectsInvalidConfiguration(t *testing.T) {
+	if _, err := httpx.TrustedProxies([]string{"invalid"}); err == nil {
+		t.Fatal("invalid CIDR accepted")
 	}
 }
 

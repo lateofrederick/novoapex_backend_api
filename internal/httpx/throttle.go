@@ -1,16 +1,21 @@
 package httpx
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
 	"math"
 	"net"
 	"net/http"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/redis/go-redis/v9"
 )
 
 // Throttle ports @nestjs/throttler v6.5.0 as wired in
@@ -31,11 +36,10 @@ import (
 //     counters, clears the pending decay timers (clearExpirationTimes) and
 //     re-fires the request as a fresh hit.
 //
-// Keying mirrors ThrottlerGuard.getTracker (req.ip) + generateKey
-// (sha256(`${class}-${handler}-${name}-${tracker}`)): with Express
-// `trust proxy = 1` (apps/api/src/main.ts:26), req.ip resolves to the client
-// address carried in X-Forwarded-For; without the header it falls back to the
-// socket peer. Each route passes a distinct name so counters never collide.
+// Identity uses the socket peer by default. Explicit trusted-proxy middleware
+// may resolve an allowlisted forwarding chain. Route templates (or a shared
+// method budget before routing) prevent resource IDs creating fresh budgets.
+// Production routers attach Redis to share limits across API replicas.
 //
 // On block the guard sets Retry-After (seconds) then throws
 // ThrottlerException('ThrottlerException: Too Many Requests', 429)
@@ -65,6 +69,7 @@ type Throttler struct {
 
 	mu      sync.Mutex
 	storage map[string]*throttleRecord
+	redis   *redis.Client
 }
 
 // NewThrottler builds a limiter for one logical route. name participates in
@@ -78,17 +83,46 @@ func NewThrottler(name string, limit int, window time.Duration) *Throttler {
 	}
 }
 
+// WithRedis shares budgets across API replicas. Redis failures fail closed.
+// Configure this while constructing the router, before serving requests.
+func (t *Throttler) WithRedis(client *redis.Client) *Throttler { t.redis = client; return t }
+
+var throttleScript = redis.NewScript(`
+local clock = redis.call('TIME')
+local now = tonumber(clock[1])*1000 + math.floor(tonumber(clock[2])/1000)
+local window = tonumber(ARGV[1])
+local limit = tonumber(ARGV[2])
+local blocked = redis.call('PTTL', KEYS[2])
+if blocked > 0 then return {limit+1, math.ceil(window/1000), math.ceil(blocked/1000), 1} end
+redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now-window)
+local count = redis.call('ZCARD', KEYS[1])
+if count >= limit then
+ redis.call('SET',KEYS[2],'1','PX',window)
+ return {count+1, math.ceil(window/1000), math.ceil(window/1000), 1}
+end
+local sequence = redis.call('INCR',KEYS[3])
+redis.call('PEXPIRE',KEYS[3],window)
+redis.call('ZADD',KEYS[1],now,tostring(now)..':'..tostring(sequence))
+redis.call('PEXPIRE',KEYS[1],window)
+return {count+1, math.ceil(window/1000), 0, 0}
+`)
+
 // Middleware applies the throttle before next.
 func (t *Throttler) Middleware(next http.Handler) http.Handler {
 	return t.middleware(next, func(*http.Request) string { return t.name })
 }
 
-// PerRouteMiddleware applies the throttle with one bucket per method+path per
-// client, approximating Nest's global ThrottlerGuard whose storage key embeds
-// the controller class and handler (every endpoint has its own budget).
+// PerRouteMiddleware keys by method and resolved route template. When routing
+// has not resolved the template yet, requests share the method budget.
 func (t *Throttler) PerRouteMiddleware(next http.Handler) http.Handler {
 	return t.middleware(next, func(r *http.Request) string {
-		return t.name + "-" + r.Method + " " + r.URL.Path
+		pattern := ""
+		if route := chi.RouteContext(r.Context()); route != nil {
+			pattern = route.RoutePattern()
+		}
+		// Before chi has resolved a handler, use a shared method budget.
+		// A literal resource ID must never allocate a new rate-limit bucket.
+		return t.name + "-" + r.Method + " " + pattern
 	})
 }
 
@@ -97,7 +131,19 @@ func (t *Throttler) middleware(next http.Handler, scope func(*http.Request) stri
 		tracker := ThrottleTracker(r)
 		key := throttleStorageKey(scope(r), tracker)
 
-		totalHits, timeToExpire, timeToBlockExpire, blocked := t.increment(key)
+		var totalHits, timeToExpire, timeToBlockExpire int
+		var blocked bool
+		if t.redis == nil {
+			totalHits, timeToExpire, timeToBlockExpire, blocked = t.increment(key)
+		} else {
+			prefix := "http-throttle:{" + key + "}"
+			values, err := throttleScript.Run(r.Context(), t.redis, []string{prefix + ":hits", prefix + ":blocked", prefix + ":sequence"}, max(t.window.Milliseconds(), 1), t.limit).Int64Slice()
+			if err != nil || len(values) != 4 {
+				WriteError(w, r, NewHTTPException(http.StatusServiceUnavailable, "Rate limiting is temporarily unavailable"))
+				return
+			}
+			totalHits, timeToExpire, timeToBlockExpire, blocked = int(values[0]), int(values[1]), int(values[2]), values[3] != 0
+		}
 
 		if blocked {
 			// throttler.guard.js: Retry-After precedes the exception.
@@ -187,25 +233,70 @@ func secondsUntil(at, now time.Time) int {
 	return int(math.Ceil(at.Sub(now).Seconds()))
 }
 
-// ThrottleTracker reproduces req.ip under Express trust proxy = 1: the
-// leftmost X-Forwarded-For entry when present, else the socket peer host.
-// Delta vs strict proxy-addr resolution: spoofed multi-hop chains ("fake,
-// real") resolve to the LEFTMOST entry rather than the second-from-right
-// untrusted hop; a single honest Caddy hop — the deployed topology — behaves
-// identically.
+// ThrottleTracker uses the socket peer unless explicit trusted-proxy middleware
+// has validated the forwarding chain. Headers alone never establish identity.
 func ThrottleTracker(r *http.Request) string {
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		for _, part := range strings.Split(xff, ",") {
-			if s := strings.TrimSpace(part); s != "" {
-				return s
-			}
-		}
+	if client, ok := r.Context().Value(trustedClientKey{}).(string); ok {
+		return client
 	}
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
 		return r.RemoteAddr
 	}
 	return host
+}
+
+type trustedClientKey struct{}
+
+// TrustedProxies accepts forwarding headers only from configured proxy peers.
+// Walk right to left until the first untrusted hop so a client-supplied prefix
+// cannot override the address appended by the trusted edge proxy.
+func TrustedProxies(cidrs []string) (func(http.Handler) http.Handler, error) {
+	var prefixes []netip.Prefix
+	for _, value := range cidrs {
+		value = strings.TrimSpace(value)
+		if value == "" {
+			continue
+		}
+		prefix, err := netip.ParsePrefix(value)
+		if err != nil {
+			if address, parseErr := netip.ParseAddr(value); parseErr == nil {
+				prefix = netip.PrefixFrom(address, address.BitLen())
+			} else {
+				return nil, fmt.Errorf("invalid trusted proxy %q: %w", value, err)
+			}
+		}
+		prefixes = append(prefixes, prefix)
+	}
+	trusted := func(address netip.Addr) bool {
+		for _, prefix := range prefixes {
+			if prefix.Contains(address.Unmap()) {
+				return true
+			}
+		}
+		return false
+	}
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			peer, err := netip.ParseAddrPort(r.RemoteAddr)
+			if err != nil || !trusted(peer.Addr()) {
+				next.ServeHTTP(w, r)
+				return
+			}
+			client := peer.Addr()
+			parts := strings.Split(r.Header.Get("X-Forwarded-For"), ",")
+			for i := len(parts) - 1; i >= 0 && trusted(client); i-- {
+				hop, err := netip.ParseAddr(strings.TrimSpace(parts[i]))
+				if err != nil {
+					next.ServeHTTP(w, r)
+					return
+				}
+				client = hop
+			}
+			ctx := context.WithValue(r.Context(), trustedClientKey{}, client.Unmap().String())
+			next.ServeHTTP(w, r.WithContext(ctx))
+		})
+	}, nil
 }
 
 // throttleStorageKey mirrors generateKey: sha256 over

@@ -25,16 +25,8 @@ import (
 //
 //	multi().set(codeKey, code, 'EX', 300).del(attemptsKey).exec()
 //
-// verifyOtp (lines 38-68) is deliberately NOT transactional in Node:
-//   - GET the code; a missing code short-circuits false WITHOUT touching the
-//     attempt counter (pinned by otp.service.spec.ts "returns false when no
-//     code is stored" asserting incr was never called);
-//   - INCR the counter, and on the first attempt align its TTL with the
-//     code's remaining lifetime via EXPIRE attemptsKey 300 (lines 50-53);
-//   - attempts > 5 burns both keys and returns false even for a correct code
-//     (lines 55-59) — the burn happens BEFORE the comparison;
-//   - a matching code burns both keys and returns true (lines 61-65);
-//   - anything else returns false leaving both keys intact.
+// Verification deliberately improves on the non-transactional legacy flow:
+// a Redis script owns attempt accounting and one-time consumption atomically.
 
 const (
 	// OTPTTL mirrors TTL_SECONDS = 300 (otp.service.ts:8) — five minutes.
@@ -57,6 +49,8 @@ const (
 // interface lets tests substitute an in-memory fake while production wires
 // NewGoRedisAdapter around *redis.Client.
 type Redis interface {
+	// VerifyOTP atomically checks, limits attempts and consumes a successful code.
+	VerifyOTP(ctx context.Context, phone, code string) (bool, error)
 	// Get returns the value and whether the key existed.
 	Get(ctx context.Context, key string) (string, bool, error)
 	// Incr applies INCR and returns the new value.
@@ -171,53 +165,35 @@ func Store(ctx context.Context, r Redis, phone, code string) error {
 	return r.MultiSetWithDelete(ctx, OTPCodeKey(phone), code, OTPTTL, OTPAttemptsKey(phone))
 }
 
-// Verify ports OtpService.verifyOtp (otp.service.ts:38-68). See the package
-// comment for the exact ordering contract, including burn-before-compare at
-// the attempt limit.
+// Verify checks and consumes a challenge in one operation so concurrent
+// requests cannot exchange one phone challenge for several sessions.
 func Verify(ctx context.Context, r Redis, phone, code string) (bool, error) {
-	codeKey := OTPCodeKey(phone)
-	stored, ok, err := r.Get(ctx, codeKey)
-	if err != nil {
-		return false, err
-	}
-	if !ok || stored == "" {
-		// Node: `if (!storedCode) return false` — counter untouched.
-		return false, nil
-	}
-
-	attemptsKey := OTPAttemptsKey(phone)
-	attempts, err := r.Incr(ctx, attemptsKey)
-	if err != nil {
-		return false, err
-	}
-	if attempts == 1 {
-		// First attempt — align the counter's TTL with the code lifetime
-		// (otp.service.ts:50-53).
-		if err := r.Expire(ctx, attemptsKey, OTPTTL); err != nil {
-			return false, err
-		}
-	}
-
-	if attempts > MaxAttempts {
-		if err := burnOTP(ctx, r, phone); err != nil {
-			return false, err
-		}
-		// Node logs logger.warn here (otp.service.ts:57).
-		return false, nil
-	}
-
-	if stored == code {
-		// Burn the OTP after successful use (otp.service.ts:61-65).
-		if err := burnOTP(ctx, r, phone); err != nil {
-			return false, err
-		}
-		return true, nil
-	}
-
-	return false, nil
+	return r.VerifyOTP(ctx, phone, code)
 }
 
-// burnOTP deletes both keys (otp.service.ts:70-72).
-func burnOTP(ctx context.Context, r Redis, phone string) error {
-	return r.Del(ctx, OTPCodeKey(phone), OTPAttemptsKey(phone))
+var verifyOTPScript = redis.NewScript(`
+local stored = redis.call('GET', KEYS[1])
+if not stored or stored == '' then return 0 end
+local attempts = redis.call('INCR', KEYS[2])
+if attempts == 1 then
+    local ttl = redis.call('PTTL', KEYS[1])
+    if ttl > 0 then redis.call('PEXPIRE', KEYS[2], ttl) end
+end
+if attempts > tonumber(ARGV[2]) then
+    redis.call('DEL', KEYS[1], KEYS[2])
+    return 0
+end
+if stored == ARGV[1] then
+    redis.call('DEL', KEYS[1], KEYS[2])
+    return 1
+end
+return 0
+`)
+
+func (a *GoRedisAdapter) VerifyOTP(ctx context.Context, phone, code string) (bool, error) {
+	result, err := verifyOTPScript.Run(ctx, a.client, []string{OTPCodeKey(phone), OTPAttemptsKey(phone)}, code, MaxAttempts).Int()
+	if err != nil {
+		return false, fmt.Errorf("auth: atomic OTP verification: %w", err)
+	}
+	return result == 1, nil
 }

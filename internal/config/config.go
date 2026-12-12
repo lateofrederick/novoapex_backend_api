@@ -13,6 +13,7 @@ import (
 const jwtSecretMinLength = 32
 
 type Config struct {
+	TrustedProxyCIDRs               string
 	NodeEnv                         string
 	Port                            int
 	MobileAPIPort                   int
@@ -95,7 +96,7 @@ func load(lookup envFunc) (*Config, error) {
 		errs = append(errs, fmt.Sprintf(format, args...))
 	}
 
-	c := &Config{}
+	c := &Config{TrustedProxyCIDRs: optionalString(lookup, "TRUSTED_PROXY_CIDRS")}
 
 	c.NodeEnv = stringWithDefault(lookup, "NODE_ENV", "development", fail)
 	if !oneOf("NODE_ENV", c.NodeEnv, nodeEnvs) {

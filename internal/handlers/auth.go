@@ -29,6 +29,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/redis/go-redis/v9"
 
 	"github.com/novoapex/novoapex-backend-api/internal/auth"
 	"github.com/novoapex/novoapex-backend-api/internal/db/gen"
@@ -72,16 +73,17 @@ type AuthDeps struct {
 	Pool   *pgxpool.Pool
 	Secret string // JWT_SECRET
 
-	Mailer     Mailer
-	WhatsApp   WhatsAppSender
-	WhatsAppID string // WHATSAPP_PHONE_NUMBER_ID (fallback channel)
+	Mailer         Mailer
+	WhatsApp       WhatsAppSender
+	WhatsAppID     string        // WHATSAPP_PHONE_NUMBER_ID
+	RateLimitRedis *redis.Client // shared budgets across API replicas
 }
 
 // MountAuth registers the /auth subtree routes on r.
 func MountAuth(r chi.Router, deps AuthDeps) {
-	otp := httpx.NewThrottler(authThrottleRequestOTP, authOTPLimit, authWindow)
-	verify := httpx.NewThrottler(authThrottleVerifyOTP, authOTPLimit, authWindow)
-	me := httpx.NewThrottler(authThrottleMe, authGlobalLimit, authWindow)
+	otp := httpx.NewThrottler(authThrottleRequestOTP, authOTPLimit, authWindow).WithRedis(deps.RateLimitRedis)
+	verify := httpx.NewThrottler(authThrottleVerifyOTP, authOTPLimit, authWindow).WithRedis(deps.RateLimitRedis)
+	me := httpx.NewThrottler(authThrottleMe, authGlobalLimit, authWindow).WithRedis(deps.RateLimitRedis)
 
 	q := gen.New(deps.Pool)
 	svc := &authService{redis: deps.Redis, q: q, secret: deps.Secret}
@@ -113,19 +115,24 @@ func authRequestOTP(deps AuthDeps, svc *authService) http.HandlerFunc {
 			return
 		}
 
-		// Flow order mirrors auth.service.ts:24-45: generate (which stores)
-		// FIRST, deliver second — a failed delivery leaves the code in redis.
+		// Phone login requires proof of control of the phone. No verified email
+		// binding exists, so a caller-chosen email must never receive its code.
+		if dto.DeliveryMethod == "email" {
+			httpx.WriteError(w, r, httpx.NewHTTPException(http.StatusBadRequest,
+				"Email login is unavailable. Request the code through WhatsApp."))
+			return
+		}
+
+		// Generate first, then deliver to the phone being authenticated.
 		code, err := auth.Generate(r.Context(), svc.redis, dto.Phone)
 		if err != nil {
 			httpx.WriteError(w, r, err)
 			return
 		}
 
-		if dto.DeliveryMethod == "email" && dto.Email != "" {
-			err = deps.Mailer.SendOtpEmail(dto.Email, code)
+		if deps.WhatsApp == nil {
+			err = errors.New("WhatsApp OTP delivery is not configured")
 		} else {
-			// Service-level fallback (auth.service.ts:32-40): anything but a
-			// well-formed email delivery goes out over WhatsApp.
 			err = deps.WhatsApp.SendTextMessage(deps.WhatsAppID, dto.Phone,
 				fmt.Sprintf(authWhatsAppTemplate, code))
 		}
@@ -358,12 +365,11 @@ type authBadRequestObject struct {
 //	short phone        -> [{"origin":"string","code":"too_small","minimum":10,"inclusive":true,"path":["phone"],"message":"Too small: expected string to have >=10 characters"}]
 //	bad email          -> [{"origin":"string","code":"invalid_format","format":"email","pattern":"/.../","path":["email"],"message":"Invalid email address"}]
 //	bad deliveryMethod -> [{"code":"invalid_value","values":["email","whatsapp"],"path":["deliveryMethod"],"message":"Invalid option: expected one of \"email\"|\"whatsapp\""}]
-//	refine violation   -> [{"code":"custom","path":["email"],"message":"Email is required when deliveryMethod is email"}]
+//	legacy email request without an address -> email-required validation error
 //
-// Fields are checked in schema-definition order (phone, email,
-// deliveryMethod) and the .refine predicate runs LAST on the best-effort
-// parsed object — it fires even when other fields failed, using the parsed
-// value ('' stays falsy, matching the live empty-email probe).
+// Fields are checked in schema-definition order. WhatsApp is the default;
+// explicit email requests validate their legacy shape then fail closed in the
+// handler because no verified email binding exists.
 //
 // Delta: httpx.FieldIssue carries only code/path/message, so the extra
 // zod-v4 issue keys (expected/received/origin/minimum/inclusive/exact/
@@ -377,7 +383,7 @@ const authMsgEmailRequired = "Email is required when deliveryMethod is email"
 type requestOtpDTO struct {
 	Phone          string
 	Email          string
-	DeliveryMethod string // defaulted to "email"
+	DeliveryMethod string // defaulted to "whatsapp"
 }
 
 type verifyOtpDTO struct {
@@ -427,7 +433,7 @@ func validateRequestOtp(raw any) (requestOtpDTO, []httpx.FieldIssue) {
 	}
 	dto.Email = emailStr
 
-	method := "email" // z.enum(['email','whatsapp']).default('email')
+	method := "whatsapp" // Phone possession is the default login proof.
 	if m, present := (*obj)["deliveryMethod"]; present && m != nil {
 		s, ok := m.(string)
 		if !ok || (s != "email" && s != "whatsapp") {

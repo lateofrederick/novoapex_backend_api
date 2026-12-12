@@ -7,6 +7,11 @@ package auth_test
 import (
 	"context"
 	"fmt"
+	"github.com/novoapex/novoapex-backend-api/internal/httpx"
+	"net/http"
+	"net/http/httptest"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -31,7 +36,7 @@ func s3StartRedis(t *testing.T) *redis.Client {
 		Started: true,
 	})
 	if err != nil {
-		t.Skipf("docker unavailable or redis failed to start (%v)", err)
+		t.Fatalf("docker unavailable or redis failed to start (%v)", err)
 	}
 	t.Cleanup(func() { _ = ctr.Terminate(context.Background()) })
 
@@ -119,5 +124,57 @@ func TestS3_OTPAgainstRealRedis(t *testing.T) {
 	}())
 	if err != nil || !ok {
 		t.Fatalf("fresh code must verify (%v,%v); counter reset works", ok, err)
+	}
+}
+
+func TestOTPConcurrentVerificationConsumesCodeOnce(t *testing.T) {
+	rdb := s3StartRedis(t)
+	store := auth.NewGoRedisAdapter(rdb)
+	const phone = "+233200000777"
+	if err := auth.Store(t.Context(), store, phone, "123456"); err != nil {
+		t.Fatal(err)
+	}
+	var accepted atomic.Int32
+	var wg sync.WaitGroup
+	for range 20 {
+		wg.Go(func() {
+			ok, err := auth.Verify(t.Context(), store, phone, "123456")
+			if err != nil {
+				t.Error(err)
+			}
+			if ok {
+				accepted.Add(1)
+			}
+		})
+	}
+	wg.Wait()
+	if got := accepted.Load(); got != 1 {
+		t.Fatalf("one challenge minted %d sessions", got)
+	}
+}
+
+func TestHTTPRateLimitSharedAcrossReplicas(t *testing.T) {
+	rdb := s3StartRedis(t)
+	handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
+	a := httpx.NewThrottler("shared-otp-audit", 1, time.Minute).WithRedis(rdb).Middleware(handler)
+	b := httpx.NewThrottler("shared-otp-audit", 1, time.Minute).WithRedis(rdb).Middleware(handler)
+	request := func(h http.Handler) int {
+		r := httptest.NewRequest(http.MethodPost, "/auth/request-otp", nil)
+		r.RemoteAddr = "198.51.100.10:1234"
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w.Code
+	}
+	if got := request(a); got != http.StatusNoContent {
+		t.Fatalf("first replica=%d", got)
+	}
+	if got := request(b); got != http.StatusTooManyRequests {
+		t.Fatalf("second replica reset shared budget: %d", got)
+	}
+	if err := rdb.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got := request(a); got != http.StatusServiceUnavailable {
+		t.Fatalf("Redis failure bypassed rate limit: %d", got)
 	}
 }

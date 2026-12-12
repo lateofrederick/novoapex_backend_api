@@ -40,6 +40,32 @@ func newS3FakeKV() *s3FakeKV {
 	return &s3FakeKV{strings: map[string]string{}, expires: map[string]time.Time{}}
 }
 
+func (f *s3FakeKV) VerifyOTP(_ context.Context, phone, code string) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	codeKey, attemptsKey := auth.OTPCodeKey(phone), auth.OTPAttemptsKey(phone)
+
+	stored, ok := f.strings[codeKey]
+	if !ok || stored == "" {
+		return false, nil
+	}
+
+	f.strings[attemptsKey] += "x"
+	attempts := len(f.strings[attemptsKey])
+	if attempts == 1 {
+		f.expires[attemptsKey] = time.Now().Add(auth.OTPTTL)
+	}
+	if attempts > auth.MaxAttempts || stored == code {
+
+		delete(f.strings, codeKey)
+		delete(f.strings, attemptsKey)
+		delete(f.expires, codeKey)
+		delete(f.expires, attemptsKey)
+		return attempts <= auth.MaxAttempts && stored == code, nil
+	}
+	return false, nil
+}
+
 func (f *s3FakeKV) Get(_ context.Context, key string) (string, bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -119,7 +145,7 @@ func s3_mount(t *testing.T, deps AuthDeps) http.Handler {
 	})(root)
 }
 
-func s3_request(h http.Handler, method, path string, body any, token, xff string) *httptest.ResponseRecorder {
+func s3_request(h http.Handler, method, path string, body any, token, clientIP string) *httptest.ResponseRecorder {
 	var rdr io.Reader = bytes.NewReader(nil)
 	if body != nil {
 		raw, _ := json.Marshal(body)
@@ -132,8 +158,8 @@ func s3_request(h http.Handler, method, path string, body any, token, xff string
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
-	if xff != "" {
-		req.Header.Set("X-Forwarded-For", xff)
+	if clientIP != "" {
+		req.RemoteAddr = clientIP + ":12345"
 	}
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
@@ -166,38 +192,15 @@ func s3_deps(kv *s3FakeKV, pool *pgxpool.Pool, mailer Mailer, wa WhatsAppSender)
 // 1. unit-level behaviour
 // ---------------------------------------------------------------------------
 
-func TestS3_RequestOTP_EmailDeliveryHappyPath(t *testing.T) {
+func TestS3_RequestOTP_RejectsUnverifiedEmailBeforeGeneratingCode(t *testing.T) {
 	kv := newS3FakeKV()
-	var gotTo, gotCode string
-	deps := s3_deps(kv, nil, s3MailerFunc(func(to, code string) error {
-		gotTo, gotCode = to, code
-		return nil
-	}), s3WAFunc(func(string, string, string) error {
-		t.Fatal("whatsapp must not be used for the email branch")
-		return nil
-	}))
-	h := s3_mount(t, deps)
-
-	const phone = "+233200000201"
-	rec := s3_request(h, http.MethodPost, "/auth/request-otp",
-		map[string]any{"phone": phone, "deliveryMethod": "email", "email": "vendor@example.com"}, "", "")
-
-	if rec.Code != http.StatusOK {
+	deps := s3_deps(kv, nil, s3MailerFunc(func(string, string) error { t.Fatal("unverified email must not receive a login code"); return nil }), s3WAFunc(func(string, string, string) error { t.Fatal("rejected request must not deliver"); return nil }))
+	rec := s3_request(s3_mount(t, deps), http.MethodPost, "/auth/request-otp", map[string]any{"phone": "+233200000201", "deliveryMethod": "email", "email": "vendor@example.com"}, "", "")
+	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
 	}
-	body := s3_decode(t, rec)
-	if body["message"] != "OTP sent successfully" {
-		t.Fatalf("body=%v", body)
-	}
-	code, ok := kv.value(auth.OTPCodeKey(phone))
-	if !ok || len(code) != 6 {
-		t.Fatalf("redis code = %q", code)
-	}
-	if gotTo != "vendor@example.com" || gotCode != code {
-		t.Fatalf("mailer args = (%q,%q), want (%q,%q)", gotTo, gotCode, "vendor@example.com", code)
-	}
-	if _, ok := kv.value(auth.OTPAttemptsKey(phone)); ok {
-		t.Fatal("attempts key must be reset by generate")
+	if _, ok := kv.value(auth.OTPCodeKey("+233200000201")); ok {
+		t.Fatal("rejected request stored a code")
 	}
 }
 
@@ -229,14 +232,14 @@ func TestS3_RequestOTP_WhatsappBranchUsesExactTemplate(t *testing.T) {
 
 func TestS3_RequestOTP_DeliveryFailureIsBare500AndKeepsCode(t *testing.T) {
 	kv := newS3FakeKV()
-	deps := s3_deps(kv, nil, s3MailerFunc(func(string, string) error {
-		return errors.New("smtp connection refused")
-	}), s3WAFunc(nil))
+	deps := s3_deps(kv, nil, s3MailerFunc(nil), s3WAFunc(func(string, string, string) error {
+		return errors.New("WhatsApp connection refused")
+	}))
 	h := s3_mount(t, deps)
 
 	const phone = "+233200000203"
 	rec := s3_request(h, http.MethodPost, "/auth/request-otp",
-		map[string]any{"phone": phone, "deliveryMethod": "email", "email": "v@example.com"}, "", "")
+		map[string]any{"phone": phone, "deliveryMethod": "whatsapp"}, "", "")
 
 	if rec.Code != http.StatusInternalServerError {
 		t.Fatalf("status=%d, want 500", rec.Code)
@@ -274,7 +277,6 @@ func TestS3_RequestOTP_ZodValidationMatrix(t *testing.T) {
 			body: map[string]any{"phone": "+233"},
 			want: []httpIssue{
 				{"too_small", []string{"phone"}, "Too small: expected string to have >=10 characters"},
-				{"custom", []string{"email"}, "Email is required when deliveryMethod is email"},
 			},
 		},
 		{
@@ -292,7 +294,6 @@ func TestS3_RequestOTP_ZodValidationMatrix(t *testing.T) {
 			body: map[string]any{"phone": "+233200000000", "email": ""},
 			want: []httpIssue{
 				{"invalid_format", []string{"email"}, "Invalid email address"},
-				{"custom", []string{"email"}, "Email is required when deliveryMethod is email"},
 			},
 		},
 		{

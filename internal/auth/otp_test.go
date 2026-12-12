@@ -36,6 +36,35 @@ func (f *s3FakeRedis) log(format string, args ...any) {
 	f.calls = append(f.calls, fmt.Sprintf(format, args...))
 }
 
+func (f *s3FakeRedis) VerifyOTP(_ context.Context, phone, code string) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	codeKey, attemptsKey := auth.OTPCodeKey(phone), auth.OTPAttemptsKey(phone)
+
+	f.calls = append(f.calls, "GET "+codeKey)
+
+	stored, ok := f.strings[codeKey]
+	if !ok || stored == "" {
+		return false, nil
+	}
+	f.calls = append(f.calls, "INCR "+attemptsKey)
+	f.strings[attemptsKey] += "x"
+	attempts := len(f.strings[attemptsKey])
+	if attempts == 1 {
+		f.calls = append(f.calls, fmt.Sprintf("EXPIRE %s %d", attemptsKey, int(auth.OTPTTL.Seconds())))
+		f.expires[attemptsKey] = time.Now().Add(auth.OTPTTL)
+	}
+	if attempts > auth.MaxAttempts || stored == code {
+		f.calls = append(f.calls, fmt.Sprintf("DEL %v", []string{codeKey, attemptsKey}))
+		delete(f.strings, codeKey)
+		delete(f.strings, attemptsKey)
+		delete(f.expires, codeKey)
+		delete(f.expires, attemptsKey)
+		return attempts <= auth.MaxAttempts && stored == code, nil
+	}
+	return false, nil
+}
+
 func (f *s3FakeRedis) Get(_ context.Context, key string) (string, bool, error) {
 	f.log("GET %s", key)
 	f.mu.Lock()

@@ -1,10 +1,13 @@
 package httpx
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"io"
 	"net"
 	"net/http"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -27,7 +30,7 @@ type Kernel struct {
 func New(extra ...func(http.Handler) http.Handler) *Kernel {
 	r := chi.NewRouter()
 	r.Use(middleware.RequestID)
-	r.Use(middleware.RealIP) //nolint:staticcheck // mandated parity with Express app.set('trust proxy', 1)
+	r.Use(limitRequestBody)
 	r.Use(RequestLogger)
 	r.Use(middleware.Recoverer)
 	r.Use(extra...)
@@ -49,6 +52,8 @@ func (k *Kernel) Start(addr string) (*http.Server, error) {
 		Addr:              addr,
 		Handler:           k.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		IdleTimeout:       60 * time.Second,
 	}
 
 	ln, err := net.Listen("tcp", addr)
@@ -85,4 +90,40 @@ func Shutdown(ctx context.Context, srv *http.Server) error {
 		return nil
 	}
 	return err
+}
+
+// Uploads may contain five images; webhook envelopes have a smaller budget.
+const MaxRequestBodyBytes int64 = 32 << 20
+const MaxWebhookBodyBytes int64 = 1 << 20
+
+func limitRequestBody(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		limit := MaxRequestBodyBytes
+		webhook := strings.HasPrefix(r.URL.Path, "/webhooks/")
+		if webhook {
+			limit = MaxWebhookBodyBytes
+		}
+		if r.ContentLength > limit {
+			WriteError(w, r, NewHTTPException(http.StatusRequestEntityTooLarge, "Request body too large"))
+			return
+		}
+		if r.Body != nil {
+			if webhook {
+				body, err := io.ReadAll(io.LimitReader(r.Body, limit+1))
+				_ = r.Body.Close()
+				if int64(len(body)) > limit {
+					WriteError(w, r, NewHTTPException(http.StatusRequestEntityTooLarge, "Request body too large"))
+					return
+				}
+				if err != nil {
+					WriteError(w, r, NewHTTPException(http.StatusBadRequest, "Invalid request body"))
+					return
+				}
+				r.Body = io.NopCloser(bytes.NewReader(body))
+			} else {
+				r.Body = http.MaxBytesReader(w, r.Body, limit)
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
 }

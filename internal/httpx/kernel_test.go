@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
@@ -92,5 +94,47 @@ func TestKernel_Recoverer(t *testing.T) {
 func TestShutdown_NilServer(t *testing.T) {
 	if err := Shutdown(context.Background(), nil); !errors.Is(err, nil) {
 		t.Errorf("nil server shutdown = %v, want nil", err)
+	}
+}
+
+func TestKernelRejectsOversizedWebhookBeforeHandler(t *testing.T) {
+	for _, chunked := range []bool{false, true} {
+		t.Run(fmt.Sprint(chunked), func(t *testing.T) {
+			k := New()
+			called := false
+			k.Router.Post("/webhooks/payments/paystack", func(w http.ResponseWriter, r *http.Request) {
+				called = true
+				_, _ = io.ReadAll(r.Body)
+				w.WriteHeader(http.StatusOK)
+			})
+			r := httptest.NewRequest(http.MethodPost, "/webhooks/payments/paystack", strings.NewReader(strings.Repeat("x", int(MaxWebhookBodyBytes+1))))
+			if chunked {
+				r.ContentLength = -1
+			}
+			w := httptest.NewRecorder()
+			k.Handler().ServeHTTP(w, r)
+			if w.Code != http.StatusRequestEntityTooLarge || called {
+				t.Fatalf("status=%d handler=%v", w.Code, called)
+			}
+		})
+	}
+}
+
+func TestKernelPreservesWebhookSignatureBytes(t *testing.T) {
+	k := New()
+	const body = `{ "event": "charge.success" }`
+	k.Router.Post("/webhooks/payments/paystack", func(w http.ResponseWriter, r *http.Request) {
+		got, _ := io.ReadAll(r.Body)
+		if string(got) != body {
+			t.Fatalf("raw bytes changed: %s", got)
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	r := httptest.NewRequest(http.MethodPost, "/webhooks/payments/paystack", strings.NewReader(body))
+	r.ContentLength = -1
+	w := httptest.NewRecorder()
+	k.Handler().ServeHTTP(w, r)
+	if w.Code != http.StatusNoContent {
+		t.Fatal(w.Code)
 	}
 }
