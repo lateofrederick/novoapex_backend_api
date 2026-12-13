@@ -220,3 +220,7 @@ networks:
     ipam:
       config:
         - subnet: 172.31.254.0/24
+          gateway: 172.31.254.1
+          # Reserve .2-.127 for static IPs (Caddy = 172.31.254.2) so auto-assigned
+          # containers (db, redis, go-api, etc.) never collide with it.
+          ip_range: 172.31.254.128/25
